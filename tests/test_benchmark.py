@@ -405,3 +405,39 @@ def test_visualise_stages_write_benchmark_rows(tmp_path, monkeypatch):
     assert by_label["plot_features"]["status"] == "ok"
     assert by_label["plot_embeddings"]["script_name"] == "visualise"
     assert by_label["plot_embeddings"]["input_args"] == "mode=density"
+
+
+def test_descendants_from_proc_match_psutil():
+    """The /proc children lookup must find the same processes psutil does."""
+    import subprocess
+    import sys
+    import time
+
+    import psutil
+
+    from kmer_ord.utils.benchmark import _descendant_pids, _rss_bytes
+
+    code = (
+        "import subprocess, sys, time;"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']);"
+        "time.sleep(20)"
+    )
+    child = subprocess.Popen([sys.executable, "-c", code])
+    try:
+        proc = psutil.Process()
+        deadline = time.time() + 10
+        expected = []
+        while time.time() < deadline:
+            expected = sorted(p.pid for p in proc.children(recursive=True))
+            if len(expected) >= 2:
+                break
+            time.sleep(0.1)
+        assert len(expected) >= 2
+        assert sorted(_descendant_pids(proc)) == expected
+        assert all((_rss_bytes(pid) or 0) > 0 for pid in expected)
+    finally:
+        for p in psutil.Process(child.pid).children(recursive=True):
+            p.kill()
+        child.kill()
+        child.wait()
+    assert _rss_bytes(child.pid) is None or _rss_bytes(child.pid) >= 0

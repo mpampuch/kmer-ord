@@ -152,8 +152,16 @@ class Context(_HasBenchmarkDir):
         return exists
     
 class DBContext(_HasBenchmarkDir):
-    def __init__(self, db_path: Path, script_name: str | None = None):
-        self.output_dir = db_path.parent
+    def __init__(self, db_path: Path, script_name: str | None = None,
+                 output_dir: Path | None = None, screen_root: Path | None = None):
+        # Plots, the run log and the benchmark log go beside the database
+        # unless another folder is given. A separate folder lets a workflow
+        # read a large database in place instead of copying it first.
+        self.output_dir = Path(output_dir) if output_dir else db_path.parent
+        if output_dir:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+        # Folder holding dr/<normalisation>/<method>/parameter_screen.
+        self.screen_root = Path(screen_root) if screen_root else None
         self.script_name = script_name
         self.artifacts = {"database": db_path}
 

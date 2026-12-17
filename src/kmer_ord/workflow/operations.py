@@ -874,7 +874,7 @@ class PlotFeatures(Operation):
         from kmer_ord.vis.feature_plots import plot_numeric_distributions, plot_categorical_vs_numeric
 
         db_path = context.get("database")
-        output_dir = db_path.parent / "plots" / "features"
+        output_dir = Path(context.output_dir) / "plots" / "features"
         output_dir.mkdir(exist_ok=True, parents=True)
 
         # Currently only the 'features' table, can expand later
@@ -925,6 +925,7 @@ class PlotEmbeddings(Operation):
                     db_path=db_path,
                     output_root=screen_output,
                     mode=self.mode,
+                    screen_root=getattr(context, "screen_root", None),
                 )
 
         context.register("embedding_plots", output_dir)

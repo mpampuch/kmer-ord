@@ -8,10 +8,21 @@ import datetime
 
 from kmer_ord.workflow.context import Context
 from kmer_ord.workflow.runner import Runner
-from kmer_ord.utils.logging_utils import section, info, warn, console, enable_run_log
+from kmer_ord.utils.logging_utils import section, info, warn, console
+from kmer_ord.utils.run_session import available_cpus, logged_run
 from kmer_ord.cli.setup import setup_app
 from kmer_ord.cli.rdna_db import rdna_db_app
 from kmer_ord.utils.threading import set_global_threads
+
+def _existing_db_dir(kw):
+    """Folder of the database a command reads, or None when it is missing.
+
+    The run log lives beside the database. A mistyped --db must not create
+    that folder just to hold the log of a command that is about to fail.
+    """
+    db_path = Path(kw["db_path"])
+    return db_path.parent if db_path.exists() else None
+
 
 app = typer.Typer(add_completion=False,
                   context_settings={"help_option_names": ["-h", "--help"]})
@@ -325,6 +336,7 @@ def format_timedelta(td: "datetime.timedelta") -> str:
 # -----------------------------
 #@app.command("ordinate", rich_help_panel="Pipeline")
 @app.command("project", rich_help_panel="Pipeline")
+@logged_run("project", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def run_pipeline(
     input: Path = typer.Option(..., "-i","--input", help="Input fasta/fastq file (can be gzipped)"),
     output_dir: Path = typer.Option(..., "-o","--output", help="Output directory"),
@@ -397,7 +409,6 @@ def run_pipeline(
         dr_methods=dr_methods,
     )
     start_time = datetime.datetime.now()
-    enable_run_log(output_dir / "kmer-ord.log")
     print_header(start_time)
     set_global_threads(threads)
 
@@ -492,6 +503,7 @@ def run_pipeline(
 
 
 @app.command("cluster", rich_help_panel="Pipeline")
+@logged_run("cluster", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def discover_pipeline(
     input: Path = typer.Option(..., "-i", "--input", help="Input fasta/fastq file"),
     output_dir: Path = typer.Option(..., "-o", "--output", help="Output directory"),
@@ -543,7 +555,6 @@ def discover_pipeline(
         dr_methods=dr_method,
     )
     start_time = datetime.datetime.now()
-    enable_run_log(output_dir / "kmer-ord.log")
     print_header(start_time)
 
     section("Starting kmer-ord clustering pipeline...")
@@ -632,18 +643,33 @@ def discover_pipeline(
 # American spelling is a hidden alias; benchmark rows stay under script_name "visualise".
 @app.command("visualize", rich_help_panel="Analysis", hidden=True)
 @app.command("visualise", rich_help_panel="Analysis")
+@logged_run("visualise", lambda kw: kw.get("output_dir") or _existing_db_dir(kw), input_file=lambda kw: kw["db_path"])
 def visualise_db(
     db_path: Path = typer.Option(..., "-d", "--db", help="Path to the SQLite/SpatiaLite database"),
     max_categories: int = typer.Option(10, "--max-categories", help="Max number of categories for categorical feature plots"),
     embeddings: bool = typer.Option(True, "--embeddings/--no-embeddings", help="Generate embedding plots"),
     embedding_mode: str = typer.Option("all", "--embedding-mode", help="Embedding plot mode: density, categorical, continuous, all"),
-    features: bool = typer.Option(True, "--features/--no-features", help="Generate feature plots")):
+    features: bool = typer.Option(True, "--features/--no-features", help="Generate feature plots"),
+    output_dir: Optional[Path] = typer.Option(
+        None, "-o", "--output",
+        help="Folder for plots/, kmer-ord.log and benchmarking/. Default: the folder of the database. "
+             "Lets a workflow read the database in place instead of copying it.",
+    ),
+    screen_root: Optional[Path] = typer.Option(
+        None, "--screen-root",
+        help="Folder containing dr/<normalisation>/<method>/parameter_screen. Default: the folder of the database.",
+    )):
     """
     Visualise database tables. `visualize` is an accepted alias.
     - Feature distributions and categorical comparisons
     - Embedding visualisations (UMAP, t-SNE, etc.)
     - Parameter-screen feature grids, when dr/<normalisation>/<method>/parameter_screen/ exists beside the database
     """
+    if not Path(db_path).is_file():
+        # Checked here because DBContext would create the folder for the
+        # benchmark log before the missing file was noticed.
+        warn(f"Database not found: {db_path}")
+        raise typer.Exit(1)
     start_time = datetime.datetime.now()
     print_header(start_time)
 
@@ -655,7 +681,7 @@ def visualise_db(
     from kmer_ord.workflow.operations import PlotFeatures, PlotEmbeddings
     from kmer_ord.workflow.context import DBContext
 
-    ctx = DBContext(db_path, script_name="visualise")
+    ctx = DBContext(db_path, script_name="visualise", output_dir=output_dir, screen_root=screen_root)
 
     if features:
         section("Generating feature plots")
@@ -672,6 +698,7 @@ def visualise_db(
 
 
 @app.command("inject", rich_help_panel="Analysis")
+@logged_run("inject", _existing_db_dir, input_file=lambda kw: kw["db_path"])
 def inject_features_cmd(
     db_path: Path = typer.Option(..., "-d", "--db", help="Path to the SQLite/SpatiaLite database"),
     input_file: Path = typer.Option(..., "-i", "--input", help="Tab-separated file (.tsv/.txt) with sequence_id column and new feature columns to add"),
@@ -797,16 +824,41 @@ def inject_features_cmd(
 
 
 @app.command("bin", rich_help_panel="Analysis")
+@logged_run("bin", lambda kw: kw["output_dir"], input_file=lambda kw: kw["db_path"])
 def run_binner(
     db_path: Path = typer.Option(..., "-d", "--db", help="Path to SQLite DB"),
     output_dir: Path = typer.Option("bins", "-o", "--output", help="Output dir for bins"),
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8050, "--port"),
+    threads: Optional[int] = typer.Option(
+        None, "-t", "--threads",
+        help="Reader threads used when exporting bins. Default: the CPUs available to this job, at most 4.",
+    ),
+    export_chunk_size: int = typer.Option(
+        900, "--export-chunk-size",
+        help="Reads fetched per database query during export. Memory per reader thread grows with this value.",
+    ),
+    cache: bool = typer.Option(
+        True, "--cache/--no-cache",
+        help="Keep embedding coordinates and used feature columns in memory so plot updates do not re-query the database.",
+    ),
 ):
     """
     Launch interactive Dash app for binning sequences.
+
+    The session log is written to <output>/kmer-ord.log and timings and peak
+    memory for start-up, plot updates and every exported bin to
+    <output>/benchmarking/.
     """
-    enable_run_log(output_dir / "kmer-ord.log")
+    if not Path(db_path).is_file():
+        warn(f"Database not found: {db_path}")
+        raise typer.Exit(1)
+    if threads is None:
+        threads = min(4, available_cpus())
+    if threads < 1:
+        warn("--threads must be at least 1.")
+        raise typer.Exit(1)
+
     from kmer_ord.dash.b2w import run_dash_app
 
     run_dash_app(
@@ -814,12 +866,16 @@ def run_binner(
         output_dir=str(output_dir),
         host=host,
         port=port,
+        threads=threads,
+        export_chunk_size=export_chunk_size,
+        cache=cache,
     )
 
 
 # -----------------------------
 # fastq to fasta
 @app.command("fastq-to-fasta", rich_help_panel="Modules")
+@logged_run("fastq-to-fasta", lambda kw: Path(kw["output"]).parent, input_file=lambda kw: kw["input"])
 def fastq_to_fasta_cmd(
     input: Path = typer.Option(..., "-i","--input", help="Input fastq file (can be gzipped)"),
     output: Path = typer.Option(..., "-o","--output", help="Output fasta file"),
@@ -829,7 +885,6 @@ def fastq_to_fasta_cmd(
     """
     Convert fastq (or fastq.gz) to fasta. Uses seqkit by default; --biopython for legacy fallback.
     """
-    enable_run_log(output.parent / "kmer-ord.log")
     if output.exists() and not force:
         info(f"Skipping conversion, FASTA already exists: {output}")
         return
@@ -845,6 +900,7 @@ def fastq_to_fasta_cmd(
 # -----------------------------
 # FASTA stats
 @app.command("fasta-stats", rich_help_panel="Modules")
+@logged_run("fasta-stats", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def fasta_stats_cmd(
     input: Path = typer.Option(..., "-i","--input", help="Input fasta file"),
     output_dir: Path = typer.Option(..., "-o","--output", help="Output directory"),
@@ -852,7 +908,6 @@ def fasta_stats_cmd(
     """
     Calculate per-sequence and overall statistics from a fasta file.
     """
-    enable_run_log(output_dir / "kmer-ord.log")
     from kmer_ord.io.summary import calculate_stats
 
     context = Context(input, output_dir, force=force)
@@ -862,6 +917,7 @@ def fasta_stats_cmd(
 # -----------------------------
 # K-mer counting
 @app.command("kmer-count", rich_help_panel="Modules")
+@logged_run("kmer-count", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def kmer_count_cmd(
     input: Path = typer.Option(..., "-i","--input", help="Input fasta file"),
     output_dir: Path = typer.Option(..., "-o","--output", help="Output directory"),
@@ -871,7 +927,6 @@ def kmer_count_cmd(
     """
     Count k-mers for a fasta file and save tsv matrix.
     """
-    enable_run_log(output_dir / "kmer-ord.log")
     context = Context(input, output_dir, force=force, threads=threads)
     from kmer_ord.workflow.operations import KmerCount
 
@@ -887,6 +942,7 @@ if __name__ == "__main__":
 # -----------------------------
 # kmer-metrics
 @app.command("kmer-metrics", rich_help_panel="Modules")
+@logged_run("kmer-metrics", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def kmer_metrics_cmd(
     input: Path = typer.Option(..., "-i", "--input",help="Input k-mer matrix TSV"),
     output_dir: Path = typer.Option(..., "-o","--output", help="Output directory"),
@@ -896,7 +952,6 @@ def kmer_metrics_cmd(
     """
     Compute per-sequence k-mer metrics (Shannon diversity, unique k-mers, etc.).
     """
-    enable_run_log(output_dir / "kmer-ord.log")
     from kmer_ord.workflow.operations import KmerMetrics
 
     context = Context(input, output_dir, force=force)
@@ -908,6 +963,7 @@ def kmer_metrics_cmd(
 # -----------------------------
 # DR
 @app.command("dr", rich_help_panel="Modules")
+@logged_run("dr", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def dr_cmd(
     input: Path = typer.Option(..., "-i","--input", help="Input k-mer matrix tsv"),
     output_dir: Path = typer.Option(..., "-o","--output", help="Output directory"),
@@ -948,7 +1004,6 @@ def dr_cmd(
         dr_methods=methods,
         method_flag="--methods",
     )
-    enable_run_log(output_dir / "kmer-ord.log")
     set_global_threads(threads)
     info(f"Using {threads} threads")
 
@@ -993,6 +1048,7 @@ def dr_cmd(
 
 
 @app.command("clustering", rich_help_panel="Modules")
+@logged_run("clustering", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def cluster_pipeline(
     input: Path = typer.Option(..., "-i", "--input", help="Input directory containing artifacts"),
     output_dir: Path = typer.Option(..., "-o", "--output"),
@@ -1003,7 +1059,6 @@ def cluster_pipeline(
     """
     Cluster sequences using existing embedding.
     """
-    enable_run_log(output_dir / "kmer-ord.log")
 
     from kmer_ord.workflow.operations import (Clustering, SpatialiteDatabase)
 
@@ -1019,6 +1074,7 @@ def cluster_pipeline(
  
 
 @app.command("run-tiara", rich_help_panel="Modules")
+@logged_run("run-tiara", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def run_tiara_cmd(
     input: Path = typer.Option(..., "-i","--input", help="Input fasta file"),
     output_dir: Path = typer.Option(..., "-o","--output", help="Output directory"),
@@ -1031,7 +1087,6 @@ def run_tiara_cmd(
     """
     Run Tiara classification on a fasta file.
     """
-    enable_run_log(output_dir / "kmer-ord.log")
     from kmer_ord.workflow.operations import Tiara
 
     context = Context(input, output_dir, force=force, threads=threads)
@@ -1043,6 +1098,7 @@ def run_tiara_cmd(
 
 
 @app.command("run-rdna", rich_help_panel="Modules")
+@logged_run("run-rdna", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def run_rdna_cmd(
     input: Path = typer.Option(..., "-i","--input", help="Input fasta file"),
     output_dir: Path = typer.Option(..., "-o","--output", help="Output directory"),
@@ -1072,7 +1128,6 @@ def run_rdna_cmd(
     """
     Run rDNA-miner (extract, assemble and classify rDNA reads) on a fasta file.
     """
-    enable_run_log(output_dir / "kmer-ord.log")
     from kmer_ord.workflow.operations import RDNAMiner
 
     context = Context(input, output_dir, force=force, threads=threads)
@@ -1095,6 +1150,7 @@ def run_rdna_cmd(
 
 
 @app.command("build-db", rich_help_panel="Modules")
+@logged_run("build-db", lambda kw: kw["output_dir"], input_file=lambda kw: kw["input"])
 def build_database(
     input: Path = typer.Option(..., "-i", "--input", help="Input directory containing artifacts"),
     output_dir: Path = typer.Option(..., "-o","--output", help="Output directory for database"),
@@ -1104,7 +1160,6 @@ def build_database(
     """
     Build Spatialite database from available artifacts.
     """
-    enable_run_log(output_dir / "kmer-ord.log")
     from kmer_ord.workflow.operations import (FeatureMerge, SpatialiteDatabase)
 
     context = Context(input, output_dir, force=force)

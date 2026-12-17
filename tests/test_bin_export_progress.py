@@ -29,16 +29,26 @@ def _bin_entry():
 
 
 class _Cursor:
+    def __init__(self, rows=None):
+        self._rows = rows
+
     def execute(self, *args, **kwargs):
         return self
 
     def fetchall(self):
+        if self._rows is not None:
+            return self._rows
         return [(0, "header"), (1, "sequence")]
 
 
 class _Connection:
+    """PRAGMA table_info through cursor(), chunk reads through execute()."""
+
     def cursor(self):
         return _Cursor()
+
+    def execute(self, query, params=()):
+        return _Cursor([(header, "ACGT") for header in params])
 
     def close(self):
         return None
@@ -48,16 +58,8 @@ def _install_fake_reads(monkeypatch):
     def fake_spatial(db_path, coordinate_systems, polygons, feature_col=None, filter_values=None):
         return pd.DataFrame({"header": ["r1", "r2"]})
 
-    def fake_read_sql(query, conn, params=None):
-        batch = list(params or [])
-        return pd.DataFrame({
-            "header": batch,
-            "sequence": ["ACGT"] * len(batch),
-        })
-
     monkeypatch.setattr(b2w, "efficient_spatialite_export", fake_spatial)
     monkeypatch.setattr(b2w, "get_connection", lambda db_path: _Connection())
-    monkeypatch.setattr(b2w.pd, "read_sql_query", fake_read_sql)
 
 
 def test_write_bin_sequences_writes_every_row(tmp_path):

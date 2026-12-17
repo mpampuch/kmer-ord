@@ -78,7 +78,36 @@ kmer-ord --help
 
 ## Usage
 
-Each `project` / `cluster` / `dr` run writes wall time and peak RAM per stage (and per inner step) to `{output}/benchmarking/benchmark_log.tsv` (raw bytes). A sibling, human readable file `{output}/benchmarking/benchmark_hr_log.tsv` mirrors that log with byte columns scaled to B/KB/MB/GB/TB/PB.
+### Logs and benchmarks
+
+Every command writes the same three things to its output folder (for `visualise` and `inject`, the folder of the database unless `--output` is given):
+
+- `kmer-ord.log`: a timestamped copy of everything printed. It starts with the command line, version, host, the CPUs and memory available to the job, and ends with a stage summary, the runtime, peak memory and the exit status, also when the command fails.
+- `benchmarking/benchmark_log.tsv`: wall time, CPU time and peak RAM per stage (and per inner step), in raw seconds and bytes. Each command adds one `<command>_total` row for the whole run.
+- `benchmarking/benchmark_hr_log.tsv`: the same rows with byte columns scaled to B/KB/MB/GB/TB/PB.
+
+### Interactive binning
+
+```bash
+kmer-ord bin --db out/kmerord.sqlite --output out/bins --host 127.0.0.1 --port 8050
+```
+
+- `--threads` sets the reader threads used when exporting bins (default: the CPUs available to the job, at most 4). Threads help when the database is not already in the page cache; on a fully cached database one or two threads are as fast.
+- `--export-chunk-size` sets how many reads are fetched per query during export (default 900).
+- `--no-cache` turns off the in-memory copy of embedding coordinates and used feature columns. With the cache, only the first plot update reads the database.
+
+Exported bins are streamed to disk, so export memory does not depend on the size of a bin. Each bin is written as `<bin>.csv` plus `<bin>.fastq` (when every read has qualities) or `<bin>.fasta`. A file being written has a `.partial` suffix until it is complete.
+
+The session log `<output>/kmer-ord.log` records each plot update, inspect, bin creation and export in plain words, and `<output>/benchmarking/` holds one row per plot update and per exported bin.
+
+### Static plots
+
+```bash
+kmer-ord visualise --db out/kmerord.sqlite                      # plots/ beside the database
+kmer-ord visualise --db /data/kmerord.sqlite --output plots_run # database read in place
+```
+
+`--output` writes `plots/`, the log and the benchmarks to another folder, so a workflow does not have to copy a large database next to its outputs. `--screen-root` names the folder that holds `dr/<normalisation>/<method>/parameter_screen` when it is not the database folder.
 
 Large-matrix recipe — PCA-pre with IncrementalPCA before DR:
 

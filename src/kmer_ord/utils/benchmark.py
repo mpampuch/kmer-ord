@@ -97,6 +97,27 @@ _current_parent: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "benchmark_parent", default=None
 )
 
+# The binner logs rows from Flask worker threads and from the export thread
+# at the same time. Appending a row and rewriting the human-readable mirror
+# must not interleave, or a row is lost from the mirror or the header is
+# written twice.
+_log_lock = threading.Lock()
+
+# Callables told about every finished row, so a run can print a stage summary
+# without re-reading a log that may hold rows from earlier runs.
+_row_listeners: list = []
+
+
+def add_row_listener(listener) -> None:
+    if listener not in _row_listeners:
+        _row_listeners.append(listener)
+
+
+def remove_row_listener(listener) -> None:
+    if listener in _row_listeners:
+        _row_listeners.remove(listener)
+
+
 # 50 ms balances sampling overhead against the risk of missing short-lived
 # allocation spikes; the stages being measured run for seconds to hours.
 _SAMPLE_INTERVAL_S = 0.05
@@ -110,20 +131,23 @@ def _get_git_commit() -> str:
     code version even when the pipeline runs from an arbitrary directory.
     """
     src_dir = Path(__file__).resolve().parent
+    # An installed copy (a container image) has no git checkout to ask. The
+    # image build records the commit it was built from in this variable.
+    baked = os.environ.get("KMERORD_GIT_COMMIT", "").strip()
     try:
         commit = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
             cwd=src_dir, capture_output=True, text=True, timeout=5,
         ).stdout.strip()
         if not commit:
-            return "N/A"
+            return baked or "N/A"
         dirty = subprocess.run(
             ["git", "status", "--porcelain"],
             cwd=src_dir, capture_output=True, text=True, timeout=5,
         ).stdout.strip()
         return f"{commit}-dirty" if dirty else commit
     except (OSError, subprocess.SubprocessError):
-        return "N/A"
+        return baked or "N/A"
 
 
 def _parse_smaps_rollup_pss(text: str) -> int | None:
@@ -149,6 +173,72 @@ def _pss_bytes(pid: int) -> int | None:
         with open(path) as handle:
             return _parse_smaps_rollup_pss(handle.read())
     except OSError:
+        return None
+
+
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+
+def _proc_children(pid: int) -> list | None:
+    """Direct children of one process from /proc, or None when unavailable.
+
+    psutil finds children by reading the stat file of every process on the
+    machine. On a shared compute node with thousands of processes that took
+    about 28 ms per sample, 20 times a second, for every timer that was open:
+    more than half a core, with the GIL held. The kernel's per-task children
+    file answers the same question in about 0.05 ms.
+    """
+    children = []
+    try:
+        task_ids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return None
+    for task_id in task_ids:
+        try:
+            with open(f"/proc/{pid}/task/{task_id}/children") as handle:
+                children.extend(int(token) for token in handle.read().split())
+        except FileNotFoundError:
+            # No children file at all means the kernel lacks it (or this is
+            # not Linux). A thread that just exited is skipped below instead.
+            if not os.path.isdir(f"/proc/{pid}/task/{task_id}"):
+                continue
+            return None
+        except (OSError, ValueError):
+            continue
+    return children
+
+
+def _descendant_pids(proc) -> list:
+    """Every live descendant pid of ``proc``, children before grandchildren."""
+    direct = _proc_children(proc.pid)
+    if direct is None:
+        try:
+            return [child.pid for child in proc.children(recursive=True)]
+        except psutil.Error:
+            return []
+    found = []
+    seen = {proc.pid}
+    queue = list(direct)
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        found.append(pid)
+        queue.extend(_proc_children(pid) or [])
+    return found
+
+
+def _rss_bytes(pid: int) -> int | None:
+    """Resident set size of one process, or None if it has exited."""
+    try:
+        with open(f"/proc/{pid}/statm") as handle:
+            return int(handle.read().split()[1]) * _PAGE_SIZE
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return psutil.Process(pid).memory_info().rss
+    except psutil.Error:
         return None
 
 
@@ -247,19 +337,14 @@ class _PeakRssSampler:
 
         children_rss = 0
         n_children = 0
-        try:
-            children = self._proc.children(recursive=True)
-        except psutil.Error:
-            children = []
-        for child in children:
-            try:
-                child_rss = child.memory_info().rss
-            except psutil.Error:
+        for child_pid in _descendant_pids(self._proc):
+            child_rss = _rss_bytes(child_pid)
+            if child_rss is None:
                 # child exited between enumeration and sampling
                 continue
             children_rss += child_rss
             n_children += 1
-            child_pss = _pss_bytes(child.pid)
+            child_pss = _pss_bytes(child_pid)
             if child_pss is None:
                 pss_complete = False
             else:
@@ -305,8 +390,11 @@ class BenchmarkTimer:
     """
 
     def __init__(self, label="Run", log_dir="benchmarking", script_name=None,
-                 input_file=None, input_args=None):
+                 input_file=None, input_args=None, as_parent=True):
         self.label = label
+        # A whole-command row passes as_parent=False so the stages inside it
+        # keep parent_label N/A, as they had before that row existed.
+        self.as_parent = as_parent
         self.log_dir = log_dir
         self.log_file = os.path.join(log_dir, "benchmark_log.tsv")
         self.script_name = script_name
@@ -341,7 +429,8 @@ class BenchmarkTimer:
     def __enter__(self):
         # snapshot the outer label before we become the current parent
         self.parent_label = _current_parent.get()
-        self._parent_token = _current_parent.set(self.label)
+        if self.as_parent:
+            self._parent_token = _current_parent.set(self.label)
         self._sampler = _PeakRssSampler()
         self._sampler.start()
         self.start_time = time.time()
@@ -409,6 +498,27 @@ class BenchmarkTimer:
         os.rename(self.log_file, rotated)
 
     def _log_metrics(self):
+        with _log_lock:
+            self._log_metrics_locked()
+        row = {
+            "stage_label": self.label,
+            "parent_label": self.parent_label,
+            "script_name": self.script_name,
+            "input_args": self.input_args,
+            "wall_time_s": self.wall_time,
+            "cpu_time_s": self.cpu_time,
+            "peak_rss_self_bytes": self.peak_rss_self,
+            "peak_rss_children_bytes": self.peak_rss_children,
+            "status": self.status,
+        }
+        for listener in list(_row_listeners):
+            try:
+                listener(row)
+            except Exception:
+                # A summary printer must never fail the stage it describes.
+                pass
+
+    def _log_metrics_locked(self):
         if os.path.isfile(self.log_file):
             self._prepare_log_file()
         log_exists = os.path.isfile(self.log_file)

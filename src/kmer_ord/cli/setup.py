@@ -2,7 +2,7 @@
 from pathlib import Path
 from typing import Optional
 
-from kmer_ord.utils.logging_utils import section, info, warn
+from kmer_ord.utils.logging_utils import console, section, info, warn
 import typer
 
 
@@ -33,7 +33,7 @@ def setup(
                                              check_tool)
     from kmer_ord.system.rdna_miner_db import install_rdna_miner_db
 
-    print("-" * 70)
+    console.print("-" * 70, markup=False, highlight=False)
     section("Starting kmerord setup...")
 
     # Tools environment
@@ -116,9 +116,9 @@ def setup(
             success = False
 
     if success:
-        print("-" * 70)
+        console.print("-" * 70, markup=False, highlight=False)
         info("\nAll tools verified successfully")
         info("\nSetup complete. kmerord is ready to use.")
     else:
-        print("-" * 70)
+        console.print("-" * 70, markup=False, highlight=False)
         warn("Some tools failed verification. Please check installation or PATH.")

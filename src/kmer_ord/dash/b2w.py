@@ -3,12 +3,16 @@ import dash
 from dash import dcc, html, Input, Output, State, ctx, ALL, MATCH
 import dash_bootstrap_components as dbc
 import pandas as pd
+import contextlib
 import copy
+import functools
 import os
 import sqlite3
 import threading
 import time
 import traceback
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import plotly.graph_objects as go
 import datashader as ds
 import datashader.transfer_functions as tf
@@ -28,24 +32,74 @@ from kmer_ord.vis.categorical_palettes import (
     categorical_hex_colors,
 )
 from kmer_ord.vis.embedding_plots import NA_COLOR, NA_LABEL
-from kmer_ord.utils.logging_utils import info, warn
+from kmer_ord.utils.benchmark import BenchmarkTimer, format_bytes
+from kmer_ord.utils.logging_utils import (
+    console,
+    format_duration,
+    info,
+    mirror_logger_to_run_log,
+    section,
+    warn,
+)
 
-def run_dash_app(db_path: str, output_dir: str, host="127.0.0.1", port=8050):
+def run_dash_app(db_path: str, output_dir: str, host="127.0.0.1", port=8050,
+                 threads: int = 1, export_chunk_size: int | None = None,
+                 cache: bool = True):
     global GLOBAL_DB_PATH, output_dir_default
+    global EXPORT_THREADS, EXPORT_CHUNK_SIZE, COORDINATE_CACHE_ENABLED
     GLOBAL_DB_PATH = db_path
     output_dir_default = output_dir
+    EXPORT_THREADS = max(1, int(threads or 1))
+    EXPORT_CHUNK_SIZE = _clamp_chunk_size(export_chunk_size)
+    COORDINATE_CACHE_ENABLED = bool(cache)
+    _coordinate_cache.clear()
 
-    initialise_app_state()
+    # Request lines go to stderr through the werkzeug logger. Copy them into
+    # kmer-ord.log too, so the log records what the session actually did.
+    mirror_logger_to_run_log("werkzeug")
 
-    print_banner(host=host, port=port)
+    with _session_timer("bin_startup", output_dir, db_path):
+        initialise_app_state()
     app.layout = build_layout()
 
     print_banner(host=host, port=port)
+    _log_session_settings(db_path, output_dir, host, port)
 
     # Interval requests must be served while export runs on a background thread.
     # Without threaded=True a one-thread server holds the export POST and the
     # status strip stays on "Export started…" until the file write finishes.
     app.run(host=host, port=port, debug=False, threaded=True)
+
+
+def _clamp_chunk_size(chunk_size) -> int:
+    """Reads fetched per SQL query, kept under SQLite's bound-variable limit."""
+    if chunk_size is None:
+        return FASTA_EXPORT_CHUNK_SIZE
+    chunk_size = int(chunk_size)
+    # 999 variables before SQLite 3.32, 32766 from then on.
+    limit = 30000 if sqlite3.sqlite_version_info >= (3, 32, 0) else 900
+    if chunk_size < 1 or chunk_size > limit:
+        clamped = min(max(chunk_size, 1), limit)
+        warn(f"--export-chunk-size {chunk_size} is outside 1-{limit}; using {clamped}.")
+        return clamped
+    return chunk_size
+
+
+def _log_session_settings(db_path, output_dir, host, port):
+    section("Binner session")
+    try:
+        db_size = format_bytes(os.path.getsize(db_path))
+    except OSError:
+        db_size = "unknown size"
+    info(f"database      {db_path} ({db_size})")
+    info(f"reads         {nr_reads:,}")
+    info(f"embeddings    {', '.join(get_available_coordinate_systems(db_path)) or 'none'}")
+    info(f"output        {output_dir}")
+    info(f"export        {EXPORT_THREADS} reader thread(s), {EXPORT_CHUNK_SIZE} reads per chunk")
+    info(f"plot cache    {'on' if COORDINATE_CACHE_ENABLED else 'off'}")
+    info(f"address       http://{host}:{port}/")
+    info("Stop the session with Ctrl+C.")
+
 
 def print_banner(host="127.0.0.1", port=8050):
     title = "BIN2WIN"
@@ -60,7 +114,7 @@ def print_banner(host="127.0.0.1", port=8050):
     )
 
     lines = []
-    lines.append("\n" * 2)
+    lines.append("")
     lines.append(border)
     lines.append(line_title)
     lines.append(border)
@@ -69,11 +123,10 @@ def print_banner(host="127.0.0.1", port=8050):
     lines.append(f"Please view the GUI at http://{host}:{port}/")
     lines.append("")
 
-    banner = "\n".join(lines) + "\n"
-
-    # Force-write and flush in case stdout is buffered
-    sys.stdout.write(banner)
-    sys.stdout.flush()
+    # Through the shared console, not sys.stdout, so the banner also lands in
+    # kmer-ord.log. Written straight to stdout it never reached the log.
+    for line in lines:
+        console.print(line, markup=False, highlight=False)
 
 
 # ---- runtime globals (set at runtime) ----
@@ -87,6 +140,110 @@ def print_banner(host="127.0.0.1", port=8050):
 #count_badges = None
 
 CLUSTER_COLS = []   # column names from the clustering table (populated at init)
+
+# Set by run_dash_app from the command line.
+EXPORT_THREADS = 1
+EXPORT_CHUNK_SIZE = 900
+COORDINATE_CACHE_ENABLED = True
+
+
+class _NullTimer:
+    """Stands in for BenchmarkTimer when there is no session output folder."""
+
+    input_args = None
+    label = None
+
+    def record_input_shape(self, n_rows, n_cols):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _session_timer(label, output_dir=None, db_path=None, input_args=None):
+    """BenchmarkTimer writing to ``<output_dir>/benchmarking`` for this session.
+
+    The binner had no benchmark rows at all. Start-up, every plot update, every
+    inspect and every exported bin now get one, in the same files and format as
+    the other commands.
+    """
+    if output_dir is None:
+        output_dir = globals().get("output_dir_default")
+    if db_path is None:
+        db_path = globals().get("GLOBAL_DB_PATH")
+    if not output_dir:
+        return _NullTimer()
+    try:
+        return BenchmarkTimer(
+            label=label,
+            log_dir=os.path.join(str(output_dir), "benchmarking"),
+            script_name="bin",
+            input_file=db_path,
+            input_args=input_args,
+        )
+    except OSError:
+        return _NullTimer()
+
+
+_action_state = threading.local()
+
+
+def _note_action(**details):
+    """Attach details to the user action being handled on this thread."""
+    notes = getattr(_action_state, "notes", None)
+    if notes is not None:
+        notes.update(details)
+
+
+def _format_action_notes(notes) -> str:
+    return ", ".join(
+        f"{key}={value}" for key, value in notes.items()
+        if key not in ("label", "title") and value not in (None, "", [])
+    )
+
+
+def _logged_action(label, title):
+    """Log one line per user action and give it a benchmark row.
+
+    The callback describes what it did with _note_action(). ``label`` and
+    ``title`` may be overridden there, because one callback serves the create,
+    inspect and export buttons.
+    """
+    def decorate(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            _action_state.notes = {}
+            started = time.perf_counter()
+            status = "done"
+            timer = _session_timer(label)
+            try:
+                with timer:
+                    try:
+                        return func(*args, **kwargs)
+                    finally:
+                        notes = _action_state.notes or {}
+                        timer.label = notes.get("label", label)
+                        timer.input_args = _format_action_notes(notes) or None
+                        if notes.get("rows") is not None:
+                            timer.record_input_shape(notes["rows"], None)
+            except Exception as exc:
+                # PreventUpdate is how Dash says "nothing to change".
+                status = "no update" if type(exc).__name__ == "PreventUpdate" else f"failed: {exc}"
+                raise
+            finally:
+                notes = _action_state.notes or {}
+                _action_state.notes = None
+                if status != "no update":
+                    details = _format_action_notes(notes)
+                    info(
+                        f"{notes.get('title', title)}: {details + ', ' if details else ''}"
+                        f"{status} in {format_duration(time.perf_counter() - started)}"
+                    )
+        return wrapper
+    return decorate
 
 # Not a features-table column. The dropdown value is a sentinel so density
 # can sit beside real features without being interpolated into SQL.
@@ -209,10 +366,164 @@ def _requested_columns(feature_cols, filter_values=None):
     return cols
 
 
+class _CoordinateCache:
+    """Embedding coordinates and feature columns kept in memory for a session.
+
+    Every plot update, inspect and overlay used to re-run the full
+    coordinates-features join and re-extract ST_X/ST_Y for every read, which
+    took 6 s on 437k reads and 18 s on 2M reads per click. The database does
+    not change while the binner runs, so each column is read once, in one
+    fixed row order (coordinates.rowid), and later requests are assembled from
+    memory. Filters are applied in pandas with the same meaning as the SQL.
+
+    Cost: a few tens of MB per million reads (float32 x/y per embedding, plus
+    each feature column the session actually uses).
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.clear()
+
+    def clear(self):
+        with self._lock:
+            self.db_path = None
+            self.headers = None
+            self.columns = {}
+
+    def _load(self, db_path, coordinate_systems, feature_cols):
+        """Read the missing columns in one pass and store them."""
+        missing_cs = [cs for cs in coordinate_systems if f"x_{cs}" not in self.columns]
+        missing_features = [col for col in feature_cols if col not in self.columns]
+        if self.headers is not None and not missing_cs and not missing_features:
+            return
+        select = ["c.sequence_id AS header"]
+        for cs in missing_cs:
+            select.append(f"ST_X(c.{cs}) AS x_{cs}")
+            select.append(f"ST_Y(c.{cs}) AS y_{cs}")
+        for col in missing_features:
+            select.append(f'f."{col}" AS "{col}"')
+        query = f"""SELECT {', '.join(select)}
+        FROM coordinates AS c
+        JOIN features AS f ON c.sequence_id = f.sequence_id
+        ORDER BY c.rowid
+        """
+        started = time.perf_counter()
+        conn = get_connection(db_path)
+        try:
+            df = pd.read_sql_query(query, conn)
+        finally:
+            conn.close()
+        if self.headers is None:
+            self.headers = df["header"]
+        elif len(df) != len(self.headers) or not df["header"].equals(self.headers):
+            raise RuntimeError("database rows changed while the binner was running")
+        for cs in missing_cs:
+            self.columns[f"x_{cs}"] = df[f"x_{cs}"].astype("float32")
+            self.columns[f"y_{cs}"] = df[f"y_{cs}"].astype("float32")
+        for col in missing_features:
+            self.columns[col] = df[col]
+        info(
+            f"Plot cache: loaded {', '.join(missing_cs + missing_features) or 'read names'} "
+            f"for {len(df):,} reads in {format_duration(time.perf_counter() - started)}"
+        )
+
+    def _load_clusters(self, db_path, cluster_cols):
+        missing = [col for col in cluster_cols if col not in self.columns]
+        if not missing:
+            return
+        col_select = ", ".join(['"sequence_id"'] + [f'"{c}"' for c in sorted(missing)])
+        conn = get_connection(db_path)
+        try:
+            cluster_df = pd.read_sql_query(f"SELECT {col_select} FROM clustering", conn)
+        finally:
+            conn.close()
+        # Same str cast as the SQL path, for the same INTEGER-vs-TEXT reason.
+        cluster_df["sequence_id"] = cluster_df["sequence_id"].astype(str)
+        merged = pd.DataFrame({"header": self.headers}).merge(
+            cluster_df, left_on="header", right_on="sequence_id", how="left"
+        )
+        if len(merged) != len(self.headers):
+            raise RuntimeError("clustering table has duplicate sequence ids")
+        for col in missing:
+            self.columns[col] = merged[col].reset_index(drop=True)
+
+    def frame(self, db_path, coordinate_systems, feature_cols=None, filter_values=None):
+        cols = _requested_columns(feature_cols, filter_values)
+        cluster_col_set = set(CLUSTER_COLS) & cols
+        feature_col_set = cols - cluster_col_set
+
+        with self._lock:
+            if self.db_path != db_path:
+                self.clear()
+                self.db_path = db_path
+            self._load(db_path, list(coordinate_systems), sorted(feature_col_set))
+            if cluster_col_set:
+                self._load_clusters(db_path, sorted(cluster_col_set))
+
+            mask = None
+            if filter_values:
+                for col, bounds in filter_values.items():
+                    if col in cluster_col_set:
+                        continue  # cluster columns not filterable, as in SQL
+                    series = self.columns[col]
+                    conditions = []
+                    if bounds.get("min") is not None:
+                        conditions.append(series >= bounds["min"])
+                    if bounds.get("max") is not None:
+                        conditions.append(series <= bounds["max"])
+                    if bounds.get("cat"):
+                        conditions.append(series.isin(list(bounds["cat"])))
+                    for condition in conditions:
+                        # SQL comparisons with NULL are never true.
+                        condition = condition.fillna(False).astype(bool)
+                        mask = condition if mask is None else (mask & condition)
+
+            data = {"header": self.headers}
+            for cs in coordinate_systems:
+                data[f"x_{cs}"] = self.columns[f"x_{cs}"]
+                data[f"y_{cs}"] = self.columns[f"y_{cs}"]
+            for col in feature_col_set:
+                data[col] = self.columns[col]
+            for col in sorted(cluster_col_set):
+                data[col] = self.columns[col]
+            df = pd.DataFrame(data)
+
+        if mask is not None:
+            df = df[mask.to_numpy()].reset_index(drop=True)
+        return df
+
+
+_coordinate_cache = _CoordinateCache()
+_cache_fallback_warned = False
+
+
 def load_coordinates_from_db(db_path,
                              coordinate_systems,
-                             feature_cols=None, 
+                             feature_cols=None,
                              filter_values=None):
+    """Coordinates and requested feature columns for the reads passing the filters.
+
+    Served from the in-memory cache when it is enabled. Anything the cache
+    cannot reproduce (an unexpected filter type, a changed database) falls
+    back to the original SQL query, so the result is never silently different.
+    """
+    global _cache_fallback_warned
+    if COORDINATE_CACHE_ENABLED:
+        try:
+            return _coordinate_cache.frame(
+                db_path, coordinate_systems, feature_cols, filter_values
+            )
+        except Exception as exc:
+            if not _cache_fallback_warned:
+                warn(f"Plot cache unavailable ({type(exc).__name__}: {exc}); querying the database directly.")
+                _cache_fallback_warned = True
+    return _load_coordinates_sql(db_path, coordinate_systems, feature_cols, filter_values)
+
+
+def _load_coordinates_sql(db_path,
+                          coordinate_systems,
+                          feature_cols=None,
+                          filter_values=None):
 
     conn = get_connection(db_path)
 
@@ -1655,6 +1966,7 @@ def populate_categorical_options(matching_id):
     State('px-spread-input', 'value'),
     prevent_initial_call=True
 )
+@_logged_action("bin_plot_update", "Plot update")
 def update_multiple_coord_plots(
     _btn, overlay_headers,
     plot_mode,
@@ -1726,6 +2038,18 @@ def update_multiple_coord_plots(
         coordinate_systems=coord_systems_to_load,
         feature_cols=feature_cols_to_load,
         filter_values=fv
+    )
+    _note_action(
+        mode=plot_mode,
+        embeddings="+".join(coord_systems_to_load),
+        colour="+".join(
+            DENSITY_LABEL if feature == DENSITY_FEATURE else str(feature)
+            for feature in (feature_cols_to_load or [])
+        ) or "none",
+        filters=_format_bin_filters(fv) or "none",
+        overlay=len(overlay_headers) if overlay_headers else None,
+        panels=len(panel_specs),
+        rows=len(df),
     )
 
     n_plots = len(panel_specs)
@@ -2110,6 +2434,7 @@ def clear_plots_to_base(_n, base_plots_data, current_legend):
     State({'type':'cat-checklist','column_name':ALL}, 'id'),
     prevent_initial_call=True
 )
+@_logged_action("bin_overlay", "Overlay points")
 def overlay_points(
     n, all_sel, all_plot_ids, selected_coords,  
     all_min_vals, all_min_ids,
@@ -2145,6 +2470,7 @@ def overlay_points(
             mask = path.contains_points(df[[xcol, ycol]].values)
             headers.update(df.loc[mask, 'header'])
 
+    _note_action(embeddings="+".join(selected_coords or []), rows=len(headers))
     return list(headers)
 
 
@@ -2326,151 +2652,346 @@ def _export_finished_message(output_dir, sequence_paths) -> str:
     )
 
 
-def _load_bin_fasta(db_path, headers, bin_name, chunk_size, bin_index, bin_total):
-    """Read fasta rows in SQL batches. The chunk line is logged before each query."""
+class _MixedQualities(Exception):
+    """A bin being streamed as FASTQ met a record without a quality string."""
+
+
+class _BinSequenceWriter:
+    """Write one bin's records to disk as they arrive.
+
+    The export used to build one DataFrame holding every sequence and quality
+    string of a bin before writing anything, which cost about 3 GB of memory
+    per gigabase in the bin. Records are now written chunk by chunk, so memory
+    no longer depends on the size of the bin.
+
+    The file is written under a ``.partial`` name and renamed when the bin is
+    complete, so an interrupted export never leaves a truncated file that
+    looks finished.
+    """
+
+    def __init__(self, out_dir: str, bin_name: str, write_fastq: bool, columns):
+        self.write_fastq = write_fastq
+        self._header = columns.index("header")
+        self._sequence = columns.index("sequence")
+        self._full_header = columns.index("full_header") if "full_header" in columns else None
+        self._qualities = columns.index("qualities") if "qualities" in columns else None
+        suffix = ".fastq" if write_fastq else ".fasta"
+        self.final_path = os.path.join(out_dir, f"{bin_name}{suffix}")
+        self.partial_path = self.final_path + ".partial"
+        self.records = 0
+        self._handle = open(self.partial_path, "w")
+
+    def write_rows(self, rows) -> None:
+        """Append one chunk. ``rows`` are tuples in the order of ``columns``."""
+        if not rows:
+            return
+        i_header, i_sequence = self._header, self._sequence
+        i_full, i_qual = self._full_header, self._qualities
+        has_full_header = i_full is not None
+        if has_full_header:
+            names = [
+                _bin_record_header(row[i_header], row[i_full], True) for row in rows
+            ]
+        else:
+            names = [str(row[i_header]) for row in rows]
+
+        if self.write_fastq:
+            # Checked before anything from this chunk is written, so the
+            # caller can restart the bin as FASTA from a clean file.
+            if not all(_has_quality_string(row[i_qual]) for row in rows):
+                raise _MixedQualities()
+            parts = [
+                f"@{name}\n{row[i_sequence]}\n+\n{row[i_qual]}\n"
+                for name, row in zip(names, rows)
+            ]
+        else:
+            parts = [
+                f">{name}\n{row[i_sequence]}\n" for name, row in zip(names, rows)
+            ]
+        self._handle.write("".join(parts))
+        self.records += len(rows)
+
+    def commit(self) -> str:
+        self._handle.close()
+        os.replace(self.partial_path, self.final_path)
+        return self.final_path
+
+    def abort(self) -> None:
+        try:
+            self._handle.close()
+        finally:
+            if os.path.exists(self.partial_path):
+                os.remove(self.partial_path)
+
+
+def _fasta_select_columns(db_path) -> list:
+    """Columns of the fasta table to export, in SELECT order."""
     conn = get_connection(db_path)
     try:
         cursor = conn.cursor()
         cursor.execute("PRAGMA table_info(fasta);")
         cols = [row[1] for row in cursor.fetchall()]
-        select_cols = ["header", "sequence"]
-        if "full_header" in cols:
-            select_cols.insert(1, "full_header")
-        if "qualities" in cols:
-            select_cols.append("qualities")
-        select_sql = ", ".join(select_cols)
+    finally:
+        conn.close()
+    select_cols = ["header", "sequence"]
+    if "full_header" in cols:
+        select_cols.insert(1, "full_header")
+    if "qualities" in cols:
+        select_cols.append("qualities")
+    return select_cols
 
-        n_chunks = ceil(len(headers) / chunk_size)
-        frames = []
-        for chunk_index, start in enumerate(range(0, len(headers), chunk_size), start=1):
-            batch = headers[start:start + chunk_size]
+
+def _iter_fasta_chunks(db_path, headers, chunk_size, threads, select_sql):
+    """Yield ``(chunk_index, rows)`` for each batch of headers, in header order.
+
+    Rows come straight from the SQLite cursor. Going through a DataFrame
+    copied every sequence and quality string twice more (into the frame and
+    back out to Python strings) for no benefit to a writer that only needs
+    the strings once.
+
+    With more than one thread, batches are read ahead by a pool of readers that
+    each hold their own SQLite connection (sqlite3 releases the GIL while it
+    reads pages). At most ``2 * threads`` chunks are in flight, so read-ahead
+    memory is bounded by that many chunks whatever the bin size, and the
+    caller still receives the chunks in order.
+    """
+    batches = [headers[start:start + chunk_size] for start in range(0, len(headers), chunk_size)]
+    connections = []
+    connections_lock = threading.Lock()
+    local = threading.local()
+
+    def fetch(batch):
+        conn = getattr(local, "conn", None)
+        if conn is None:
+            conn = get_connection(db_path)
+            local.conn = conn
+            with connections_lock:
+                connections.append(conn)
+        placeholders = ", ".join("?" * len(batch))
+        query = (
+            f"SELECT {select_sql} FROM fasta "
+            f"WHERE header IN ({placeholders});"
+        )
+        return conn.execute(query, batch).fetchall()
+
+    try:
+        if threads <= 1 or len(batches) <= 1:
+            for chunk_index, batch in enumerate(batches, start=1):
+                yield chunk_index, fetch(batch)
+            return
+
+        window = threads * 2
+        pending = deque()
+        pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="bin-export-read")
+        try:
+            for chunk_index, batch in enumerate(batches, start=1):
+                pending.append((chunk_index, pool.submit(fetch, batch)))
+                if len(pending) >= window:
+                    index, future = pending.popleft()
+                    yield index, future.result()
+            while pending:
+                index, future = pending.popleft()
+                yield index, future.result()
+        finally:
+            for _index, future in pending:
+                future.cancel()
+            pool.shutdown(wait=True)
+    finally:
+        with connections_lock:
+            for conn in connections:
+                conn.close()
+
+
+def _stream_bin_sequences(db_path, headers, output_dir, name, chunk_size, threads,
+                          select_columns, write_fastq, bin_index, bin_total):
+    """Write one bin's sequence file. Returns ``(path or None, records, bytes)``.
+
+    Raises _MixedQualities, after removing the partial file, when the bin was
+    being written as FASTQ and a record without qualities turns up.
+    """
+    n_chunks = ceil(len(headers) / chunk_size)
+    writer = _BinSequenceWriter(output_dir, name, write_fastq, select_columns)
+    select_sql = ", ".join(select_columns)
+    try:
+        for chunk_index, rows in _iter_fasta_chunks(db_path, headers, chunk_size, threads, select_sql):
+            writer.write_rows(rows)
             _note_export_progress(
-                f"Bin '{bin_name}': fasta chunk {chunk_index}/{n_chunks}",
+                f"Bin '{name}': fasta chunk {chunk_index}/{n_chunks} "
+                f"({writer.records:,} of {len(headers):,} reads written)",
                 stage="fasta",
                 bin_index=bin_index,
                 bin_total=bin_total,
                 log=_should_log_fasta_chunk(chunk_index, n_chunks),
             )
-            placeholders = ", ".join("?" * len(batch))
-            query = (
-                f"SELECT {select_sql} FROM fasta "
-                f"WHERE header IN ({placeholders});"
-            )
-            frame = pd.read_sql_query(query, conn, params=batch)
-            if not frame.empty:
-                frames.append(frame)
-        if not frames:
-            return pd.DataFrame()
-        return pd.concat(frames, ignore_index=True)
-    finally:
-        conn.close()
+    except BaseException:
+        writer.abort()
+        raise
+    if writer.records == 0:
+        writer.abort()
+        return None, 0, 0
+    path = writer.commit()
+    return path, writer.records, os.path.getsize(path)
 
 
-def run_bin_export(bins_data, db_path, output_dir, chunk_size=FASTA_EXPORT_CHUNK_SIZE) -> str:
-    """Export every bin. Each stage is logged before the next one starts."""
-    os.makedirs(output_dir, exist_ok=True)
-    n_bins = len(bins_data)
-    sequence_paths = []
+def _resolve_export_threads(threads) -> int:
+    if threads is None:
+        threads = EXPORT_THREADS
+    try:
+        return max(1, int(threads))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _export_bin(bin_entry, bin_index, n_bins, db_path, output_dir, chunk_size, threads):
+    """Export one bin. Returns the sequence file path, or None if none was written."""
+    name = bin_entry["bin_name"]
+    coordinate_system = bin_entry.get("coordinate_system")
+    polygon = bin_entry.get("polygon") or []
+    filters = _format_bin_filters(bin_entry.get("filters")) or "none"
     _note_export_progress(
-        f"Export started: {n_bins} bin(s) -> {output_dir}",
-        stage="start",
+        (
+            f"Bin {bin_index}/{n_bins} '{name}': {coordinate_system}, "
+            f"{len(polygon)} polygon points, filters: {filters}"
+        ),
+        stage="bin",
+        bin_index=bin_index,
         bin_total=n_bins,
     )
 
-    for bin_index, bin_entry in enumerate(bins_data, start=1):
-        name = bin_entry["bin_name"]
-        coordinate_system = bin_entry.get("coordinate_system")
-        polygon = bin_entry.get("polygon") or []
-        filters = _format_bin_filters(bin_entry.get("filters")) or "none"
+    started = time.perf_counter()
+    df_filt = efficient_spatialite_export(
+        db_path=db_path,
+        coordinate_systems=[coordinate_system],
+        polygons={coordinate_system: polygon},
+        feature_col=None,
+        filter_values=bin_entry.get("filters"),
+    )
+    _note_export_progress(
+        (
+            f"Bin '{name}': spatial query finished in "
+            f"{format_duration(time.perf_counter() - started)}, {len(df_filt):,} rows"
+        ),
+        stage="spatial",
+        bin_index=bin_index,
+        bin_total=n_bins,
+    )
+
+    csv_path = os.path.join(output_dir, f"{name}.csv")
+    df_filt.to_csv(csv_path, index=False)
+    _note_export_progress(
+        f"Bin '{name}': wrote CSV {csv_path} ({format_bytes(os.path.getsize(csv_path))})",
+        stage="csv",
+        bin_index=bin_index,
+        bin_total=n_bins,
+    )
+
+    if "header" not in df_filt.columns:
         _note_export_progress(
-            (
-                f"Bin {bin_index}/{n_bins} '{name}': {coordinate_system}, "
-                f"{len(polygon)} polygon points, filters: {filters}"
-            ),
-            stage="bin",
-            bin_index=bin_index,
-            bin_total=n_bins,
-        )
-
-        started = time.perf_counter()
-        df_filt = efficient_spatialite_export(
-            db_path=db_path,
-            coordinate_systems=[coordinate_system],
-            polygons={coordinate_system: polygon},
-            feature_col=None,
-            filter_values=bin_entry.get("filters"),
-        )
-        _note_export_progress(
-            (
-                f"Bin '{name}': spatial query finished in "
-                f"{time.perf_counter() - started:.1f}s, {len(df_filt)} rows"
-            ),
-            stage="spatial",
-            bin_index=bin_index,
-            bin_total=n_bins,
-        )
-
-        csv_path = os.path.join(output_dir, f"{name}.csv")
-        df_filt.to_csv(csv_path, index=False)
-        _note_export_progress(
-            f"Bin '{name}': wrote CSV {csv_path} ({os.path.getsize(csv_path)} bytes)",
-            stage="csv",
-            bin_index=bin_index,
-            bin_total=n_bins,
-        )
-
-        if "header" not in df_filt.columns:
-            _note_export_progress(
-                f"Bin '{name}': spatial result has no header column; skipped sequences",
-                stage="sequences",
-                bin_index=bin_index,
-                bin_total=n_bins,
-            )
-            continue
-
-        headers = df_filt["header"].unique().tolist()
-        if not headers:
-            _note_export_progress(
-                f"Bin '{name}': spatial query returned no sequences",
-                stage="sequences",
-                bin_index=bin_index,
-                bin_total=n_bins,
-            )
-            continue
-
-        fasta_df = _load_bin_fasta(
-            db_path,
-            headers,
-            name,
-            chunk_size,
-            bin_index=bin_index,
-            bin_total=n_bins,
-        )
-        if fasta_df.empty:
-            _note_export_progress(
-                f"Bin '{name}': no sequences found for {len(headers)} headers",
-                stage="sequences",
-                bin_index=bin_index,
-                bin_total=n_bins,
-            )
-            continue
-
-        write_started = time.perf_counter()
-        out_path = write_bin_sequences(fasta_df, output_dir, name)
-        sequence_paths.append(out_path)
-        suffix = os.path.splitext(out_path)[1].lstrip(".").upper()
-        _note_export_progress(
-            (
-                f"Bin '{name}': wrote {out_path} "
-                f"({suffix}, {len(fasta_df)} rows, {time.perf_counter() - write_started:.1f}s)"
-            ),
+            f"Bin '{name}': spatial result has no header column; skipped sequences",
             stage="sequences",
             bin_index=bin_index,
             bin_total=n_bins,
         )
+        return None, 0
+
+    headers = df_filt["header"].unique().tolist()
+    del df_filt
+    if not headers:
+        _note_export_progress(
+            f"Bin '{name}': spatial query returned no sequences",
+            stage="sequences",
+            bin_index=bin_index,
+            bin_total=n_bins,
+        )
+        return None, 0
+
+    select_columns = _fasta_select_columns(db_path)
+    has_qualities = "qualities" in select_columns
+    write_started = time.perf_counter()
+    stream_args = (db_path, headers, output_dir, name, chunk_size, threads, select_columns)
+    try:
+        out_path, n_records, n_bytes = _stream_bin_sequences(
+            *stream_args, has_qualities, bin_index, n_bins
+        )
+    except _MixedQualities:
+        # FASTQ needs a quality string on every record. Same rule as before:
+        # one record without qualities makes the whole bin FASTA.
+        _note_export_progress(
+            f"Bin '{name}': some records have no quality string; writing FASTA instead of FASTQ",
+            stage="fasta",
+            bin_index=bin_index,
+            bin_total=n_bins,
+        )
+        out_path, n_records, n_bytes = _stream_bin_sequences(
+            *stream_args, False, bin_index, n_bins
+        )
+
+    if out_path is None:
+        _note_export_progress(
+            f"Bin '{name}': no sequences found for {len(headers)} headers",
+            stage="sequences",
+            bin_index=bin_index,
+            bin_total=n_bins,
+        )
+        return None, 0
+
+    elapsed = time.perf_counter() - write_started
+    suffix = os.path.splitext(out_path)[1].lstrip(".").upper()
+    rate = n_bytes / elapsed / (1024 * 1024) if elapsed > 0 else 0.0
+    _note_export_progress(
+        (
+            f"Bin '{name}': wrote {out_path} "
+            f"({suffix}, {n_records} rows, {format_bytes(n_bytes)}, "
+            f"{format_duration(elapsed)}, {rate:.0f} MB/s)"
+        ),
+        stage="sequences",
+        bin_index=bin_index,
+        bin_total=n_bins,
+    )
+    return out_path, n_records
+
+
+def run_bin_export(bins_data, db_path, output_dir, chunk_size=None, threads=None) -> str:
+    """Export every bin. Each stage is logged before the next one starts.
+
+    Bins are exported one after another; ``threads`` readers work inside the
+    current bin. Each bin gets its own row in the benchmark log.
+    """
+    if chunk_size is None:
+        chunk_size = EXPORT_CHUNK_SIZE
+    threads = _resolve_export_threads(threads)
+    os.makedirs(output_dir, exist_ok=True)
+    n_bins = len(bins_data)
+    sequence_paths = []
+    _note_export_progress(
+        f"Export started: {n_bins} bin(s) -> {output_dir} "
+        f"({threads} reader thread(s), {chunk_size} reads per chunk)",
+        stage="start",
+        bin_total=n_bins,
+    )
+
+    started = time.perf_counter()
+    total_reads = 0
+    with _session_timer("bin_export", output_dir, db_path,
+                        input_args=f"bins={n_bins} threads={threads} chunk_size={chunk_size}") as total_timer:
+        for bin_index, bin_entry in enumerate(bins_data, start=1):
+            with _session_timer("bin_export_bin", output_dir, db_path,
+                                input_args=f"bin={bin_entry.get('bin_name')} threads={threads}") as bin_timer:
+                out_path, n_records = _export_bin(
+                    bin_entry, bin_index, n_bins, db_path, output_dir, chunk_size, threads
+                )
+                bin_timer.record_input_shape(n_records, None)
+            total_reads += n_records
+            if out_path is not None:
+                sequence_paths.append(out_path)
+        total_timer.record_input_shape(total_reads, None)
 
     message = _export_finished_message(output_dir, sequence_paths)
-    _note_export_progress(f"Export complete: {message}", stage="complete")
+    _note_export_progress(
+        f"Export complete: {message} "
+        f"{total_reads:,} reads in {format_duration(time.perf_counter() - started)}.",
+        stage="complete",
+    )
     return message
 
 
@@ -2487,7 +3008,7 @@ def _export_worker(bins_data, db_path, output_dir, chunk_size):
         _finish_export(f"Export failed: {exc}", error=details)
 
 
-def start_bin_export(bins_data, db_path, output_dir, chunk_size=FASTA_EXPORT_CHUNK_SIZE) -> str:
+def start_bin_export(bins_data, db_path, output_dir, chunk_size=None) -> str:
     """Start one export thread. A second call while it runs does not start another.
 
     The click handler returns immediately. Dash cannot change the status strip
@@ -2560,7 +3081,7 @@ def start_bin_export(bins_data, db_path, output_dir, chunk_size=FASTA_EXPORT_CHU
     ],
     prevent_initial_call=True
 )
-
+@_logged_action("bin_operation", "Bin operation")
 def handle_bin_operations(
     create_clicks, inspect_clicks, export_clicks,
     all_sel, all_plot_ids, bin_name, bins_data,   
@@ -2624,6 +3145,11 @@ def handle_bin_operations(
             })
             error_message = f"Bin '{bin_name}' created successfully."
             bin_name_value = ""
+            _note_action(
+                label="bin_create", title="Bin created", name=bin_name,
+                embedding=active_cs, polygon_points=len(polygon),
+                filters=_format_bin_filters(fv) or "none",
+            )
 
     elif ctx_trig == 'inspect-bin-button':
         active_lassos = [
@@ -2654,6 +3180,10 @@ def handle_bin_operations(
             path = Path(pts)
             mask = path.contains_points(df_master[[xcol, ycol]].values)
 
+            _note_action(
+                label="bin_inspect", title="Bin inspected", embedding=active_cs,
+                polygon_points=len(pts), rows=int(mask.sum()),
+            )
             if mask.any():
                 sub_df = df_master.loc[mask].copy()
                 table_content = dash_table.DataTable(
@@ -2675,6 +3205,10 @@ def handle_bin_operations(
         else:
             error_message = start_bin_export(
                 bins_data, GLOBAL_DB_PATH, output_dir_default
+            )
+            _note_action(
+                label="bin_export_request", title="Export requested",
+                bins=len(bins_data), result=error_message,
             )
             if error_message == EXPORT_STARTED:
                 interval_disabled = False
@@ -2721,6 +3255,7 @@ def remove_bin(n_clicks_list, bins_data):
         raise PreventUpdate
     idx = triggered["index"]
     if 0 <= idx < len(bins_data):
+        info(f"Bin removed: name={bins_data[idx].get('bin_name')}")
         bins_data = [b for i, b in enumerate(bins_data) if i != idx]
     return bins_data, _build_bin_list(bins_data)
 

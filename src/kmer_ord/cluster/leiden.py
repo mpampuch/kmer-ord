@@ -1,3 +1,4 @@
+from kmer_ord.utils.logging_utils import warn
 # kmer_ord/cluster/leiden.py
 
 def run_leiden(A, resolution=1.0, n_iterations=-1, seed=42):
@@ -13,7 +14,7 @@ def run_leiden(A, resolution=1.0, n_iterations=-1, seed=42):
     import igraph as ig
     
     if A.nnz == 0:
-        print("[Warning] Graph has no edges. Cannot run Leiden.")
+        warn("Graph has no edges. Cannot run Leiden.")
         return np.array([]), np.nan
 
     # Convert to igraph
@@ -35,7 +36,7 @@ def run_leiden(A, resolution=1.0, n_iterations=-1, seed=42):
         modularity = g.modularity(labels, weights=g.es["weight"])
         return labels, modularity
     except Exception as e:
-        print(f"[Error] Leiden clustering failed: {e}")
+        warn(f"Leiden clustering failed: {e}")
         return np.array([]), np.nan
 
 

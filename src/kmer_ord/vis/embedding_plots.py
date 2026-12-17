@@ -918,8 +918,8 @@ def render_param_screen_feature_grid(
     return out_path
 
 
-def _discover_param_screen_dirs(db_path: Path) -> list[Path]:
-    dr_root = Path(db_path).parent / "dr"
+def _discover_param_screen_dirs(db_path: Path, screen_root: Path | None = None) -> list[Path]:
+    dr_root = (Path(screen_root) if screen_root else Path(db_path).parent) / "dr"
     if not dr_root.is_dir():
         return []
     return sorted(path for path in dr_root.glob("*/*/parameter_screen") if path.is_dir())
@@ -943,7 +943,8 @@ def _copy_param_screen_density(screen_dir: Path, output_root: Path) -> Path | No
     return dest
 
 
-def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "all") -> None:
+def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "all",
+                               screen_root: Path | None = None) -> None:
     """Colour each parameter-screen panel by the features table.
 
     One small-multiple grid per feature per method. The density grid already
@@ -959,7 +960,7 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
     if mode not in ("density", "categorical", "continuous", "all"):
         return
 
-    screen_dirs = _discover_param_screen_dirs(db_path)
+    screen_dirs = _discover_param_screen_dirs(db_path, screen_root)
     if not screen_dirs:
         return
 
