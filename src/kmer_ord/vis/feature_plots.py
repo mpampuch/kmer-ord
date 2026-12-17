@@ -1,4 +1,5 @@
 import matplotlib.pyplot as plt
+import numpy as np
 import seaborn as sns
 import pandas as pd
 import pathlib as Path
@@ -47,6 +48,31 @@ def plot_numeric_composite(df: pd.DataFrame, output_dir):
     info(f"Saved: {output_dir / 'numeric_composite.png'}")
 
 
+def _strip_points(ax, df, categorical, numeric, order, palette_dict, *,
+                  jitter, size, linewidth, alpha=None):
+    """Jittered points per category, drawn as one marker set per category.
+
+    sns.stripplot with hue stores a colour for every point. Matplotlib then
+    draws the points one path at a time, which took about 3 s per panel for
+    437k reads and was three quarters of the whole visualise run. All points
+    of a category share one colour here, so each category is a single marker
+    set that the renderer stamps in one call. Every read is still drawn, with
+    the same jitter width, size, edge and colour as before.
+    """
+    for position, category in enumerate(order):
+        values = df.loc[df[categorical] == category, numeric].dropna().to_numpy()
+        if values.size == 0:
+            continue
+        offsets = np.random.uniform(-jitter, jitter, values.size)
+        ax.plot(
+            position + offsets, values,
+            linestyle="", marker="o", markersize=size,
+            markerfacecolor=palette_dict[category],
+            markeredgecolor="black", markeredgewidth=linewidth,
+            alpha=alpha, zorder=3,
+        )
+
+
 def plot_boxplot(df: pd.DataFrame, categorical: str, numeric: str, output_dir):
     plt.figure()
     order = df.groupby(categorical)[numeric].median().sort_values().index
@@ -59,10 +85,10 @@ def plot_boxplot(df: pd.DataFrame, categorical: str, numeric: str, output_dir):
         medianprops={"color": "black", "linewidth": 1.4},
         showfliers=False, legend=False
     )
-    sns.stripplot(
-        data=df, x=categorical, y=numeric, order=order,
-        hue=categorical, palette=palette_dict,
-        jitter=True, edgecolor='k', linewidth=0.5, size=3
+    # jitter=True in seaborn is a half-width of 0.1.
+    _strip_points(
+        plt.gca(), df, categorical, numeric, order, palette_dict,
+        jitter=0.1, size=3, linewidth=0.5,
     )
     plt.title(f"{numeric} by {categorical}")
     plt.xlabel("")
@@ -97,11 +123,9 @@ def plot_categorical_composite(df, categorical, numeric_cols, output_dir):
             medianprops={"color": "black", "linewidth": 1.4},
             showfliers=False, legend=False, ax=ax
         )
-        sns.stripplot(
-            data=df, x=categorical, y=num_col, order=order,
-            hue=categorical, palette=palette_dict,
-            jitter=0.075, size=2.5, alpha=0.7,
-            edgecolor="black", linewidth=0.3, legend=False, ax=ax
+        _strip_points(
+            ax, df, categorical, num_col, order, palette_dict,
+            jitter=0.075, size=2.5, linewidth=0.3, alpha=0.7,
         )
         ax.set_title(num_col)
         ax.set_xlabel("")
