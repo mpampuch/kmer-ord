@@ -2821,7 +2821,12 @@ def _stream_bin_sequences(db_path, headers, output_dir, name, chunk_size, thread
                 stage="fasta",
                 bin_index=bin_index,
                 bin_total=bin_total,
-                log=_should_log_fasta_chunk(chunk_index, n_chunks),
+                # About ten progress lines per bin however large it is. Every
+                # tenth chunk was 230 lines for a two-million-read bin.
+                log=_should_log_fasta_chunk(
+                    chunk_index, n_chunks,
+                    every=max(FASTA_CHUNK_LOG_EVERY, ceil(n_chunks / 10)),
+                ),
             )
     except BaseException:
         writer.abort()

@@ -201,3 +201,16 @@ def test_each_bin_gets_a_benchmark_row(tmp_path, monkeypatch):
     assert len(total) == 1 and total[0]["input_rows"] == "12"
     assert total[0]["script_name"] == "bin"
     assert (out / "benchmarking" / "benchmark_hr_log.tsv").exists()
+
+
+def test_large_bin_logs_about_ten_progress_lines(tmp_path, monkeypatch):
+    db = tmp_path / "db.sqlite"
+    _make_db(db, n=400, qualities="none", full_header=False)
+    _select_headers(monkeypatch, [f"read{i:03d}" for i in range(400)])
+    out = tmp_path / "bins"
+    run_bin_export([_bin()], str(db), str(out), chunk_size=1, threads=1)
+    chunk_lines = [line for line in b2w.export_progress_history() if "fasta chunk" in line]
+    assert 10 <= len(chunk_lines) <= 12
+    assert "fasta chunk 1/400" in chunk_lines[0]
+    assert "fasta chunk 400/400" in chunk_lines[-1]
+    assert (out / "binA.fasta").read_text().count(">") == 400
