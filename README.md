@@ -100,6 +100,20 @@ Exported bins are streamed to disk, so export memory does not depend on the size
 
 The session log `<output>/kmer-ord.log` records each plot update, inspect, bin creation and export in plain words, and `<output>/benchmarking/` holds one row per plot update and per exported bin.
 
+A bin can be renamed before export: edit its name in the bin list and press Enter.
+
+#### Screened embedding versions
+
+When the project was run with `--screen_params`, each embedding selected under "Coordinate Systems" gets a "hyperparameters" picker listing `default` and every screened combination (for example `n_neighbors=10 · FP_ratio=0.1`). Each chosen version is drawn as its own panel, and a bin can be drawn on any of them. The bin list and the log record which version a bin was drawn on.
+
+The binner takes a screened version from the database when it is stored there, and otherwise reads its TSV from `dr/<normalisation>/<method>/parameter_screen/` beside the database (or under `--screen-root`). Bins export the same reads either way.
+
+- By default nothing is added to the database and the TSV files are read on demand.
+- `kmer-ord project --screen_params --screen-to-db` (also `build-db` and `clustering`) stores the screened versions in the database when it is built.
+- `kmer-ord bin --import-screen` stores the versions that are not in an existing database yet, once, before the app starts.
+
+Stored versions are indexed POINT columns of `coordinates`, listed in the `screen_embeddings` table. They cost about 115 bytes per read per version: importing 70 versions for 437k reads took 3 minutes and grew a 13.9 GB database by 3.6 GB.
+
 ### Static plots
 
 ```bash

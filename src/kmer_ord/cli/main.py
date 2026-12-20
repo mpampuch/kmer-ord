@@ -155,6 +155,11 @@ def _validate_pca_pre_flags(pca_pre: bool, keep_pcs, keep_variance) -> None:
         )
 
 
+_SCREEN_TO_DB_HELP = (
+    "Also write the parameter-screen embeddings into the database (indexed, about 115 bytes per read per version). Without it the binner reads them from the screen TSV files."
+)
+
+
 def _screen_flag_is_set(value) -> bool:
     if value is None:
         return False
@@ -363,6 +368,7 @@ def run_pipeline(
     screen_range1: List[str] = typer.Option([], "--screen_range1", help=_SCREEN_RANGE1_HELP),
     screen_range2: List[str] = typer.Option([], "--screen_range2", help=_SCREEN_RANGE2_HELP),
     screen_grid: Optional[str] = typer.Option(None, "--screen_grid", help=_SCREEN_GRID_HELP),
+    screen_to_db: bool = typer.Option(False, "--screen-to-db", help=_SCREEN_TO_DB_HELP),
     dr_on_failure: str = typer.Option(
         "continue", "--dr-on-failure", click_type=_DR_ON_FAILURE, help=_DR_ON_FAILURE_HELP
     ),
@@ -408,6 +414,8 @@ def run_pipeline(
         screen_params=screen_params,
         dr_methods=dr_methods,
     )
+    if screen_to_db and not screen_params:
+        raise typer.BadParameter("--screen-to-db requires --screen_params")
     start_time = datetime.datetime.now()
     print_header(start_time)
     set_global_threads(threads)
@@ -493,7 +501,8 @@ def run_pipeline(
             on_failure=dr_on_failure,
             verbose=verbose,),
         FeatureMerge(),
-        SpatialiteDatabase(preserve_fastq=_preserve_fastq_enabled(preserve_fastq))]
+        SpatialiteDatabase(preserve_fastq=_preserve_fastq_enabled(preserve_fastq),
+                           screen_to_db=screen_to_db)]
 
     runner = Runner(operations)
     runner.run(context)
@@ -842,9 +851,22 @@ def run_binner(
         True, "--cache/--no-cache",
         help="Keep embedding coordinates and used feature columns in memory so plot updates do not re-query the database.",
     ),
+    screen_root: Optional[Path] = typer.Option(
+        None, "--screen-root",
+        help="Folder containing dr/<normalisation>/<method>/parameter_screen. Default: the folder of the database.",
+    ),
+    import_screen: bool = typer.Option(
+        False, "--import-screen",
+        help="Before starting, write the parameter-screen embeddings that are not in the database yet into it (indexed, about 115 bytes per read per version). Done once per database. Without it they are read from the screen TSV files.",
+    ),
 ):
     """
     Launch interactive Dash app for binning sequences.
+
+    When the project was run with --screen_params, each embedding gets a
+    Hyperparameters picker listing its screened versions. Versions stored in
+    the database are used from there; the others are read from
+    dr/<normalisation>/<method>/parameter_screen/ beside the database.
 
     The session log is written to <output>/kmer-ord.log and timings and peak
     memory for start-up, plot updates and every exported bin to
@@ -869,6 +891,8 @@ def run_binner(
         threads=threads,
         export_chunk_size=export_chunk_size,
         cache=cache,
+        screen_root=str(screen_root) if screen_root else None,
+        import_screen=import_screen,
     )
 
 
@@ -1055,6 +1079,7 @@ def cluster_pipeline(
     method: str = typer.Option("hdbscan", "--method"),
     force: bool = typer.Option(False, "-f", "--force"),
     preserve_fastq: str = _preserve_fastq_option(),
+    screen_to_db: bool = typer.Option(False, "--screen-to-db", help=_SCREEN_TO_DB_HELP),
 ):
     """
     Cluster sequences using existing embedding.
@@ -1065,7 +1090,8 @@ def cluster_pipeline(
     context = Context(input, output_dir, force=force)
 
     operations = [Clustering(method=method),
-                  SpatialiteDatabase(preserve_fastq=_preserve_fastq_enabled(preserve_fastq))]
+                  SpatialiteDatabase(preserve_fastq=_preserve_fastq_enabled(preserve_fastq),
+                                     screen_to_db=screen_to_db)]
 
     runner = Runner(operations)
     runner.run(context)
@@ -1156,6 +1182,7 @@ def build_database(
     output_dir: Path = typer.Option(..., "-o","--output", help="Output directory for database"),
     force: bool = typer.Option(False, "-f", "--force", help="Recompute even if output exists"),
     preserve_fastq: str = _preserve_fastq_option(),
+    screen_to_db: bool = typer.Option(False, "--screen-to-db", help=_SCREEN_TO_DB_HELP),
 ):
     """
     Build Spatialite database from available artifacts.
@@ -1164,7 +1191,8 @@ def build_database(
 
     context = Context(input, output_dir, force=force)
 
-    operation = SpatialiteDatabase(preserve_fastq=_preserve_fastq_enabled(preserve_fastq))
+    operation = SpatialiteDatabase(preserve_fastq=_preserve_fastq_enabled(preserve_fastq),
+                                   screen_to_db=screen_to_db)
     operation.run(context)
 
     info(f"Database created at: {context.get('database')}")

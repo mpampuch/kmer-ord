@@ -32,6 +32,12 @@ from kmer_ord.vis.categorical_palettes import (
     categorical_hex_colors,
 )
 from kmer_ord.vis.embedding_plots import NA_COLOR, NA_LABEL
+from kmer_ord.io.screen_embeddings import (
+    import_screen_versions,
+    load_screen_coordinates,
+    resolve_screen_versions,
+    screen_column_names,
+)
 from kmer_ord.utils.benchmark import BenchmarkTimer, format_bytes
 from kmer_ord.utils.logging_utils import (
     console,
@@ -44,7 +50,7 @@ from kmer_ord.utils.logging_utils import (
 
 def run_dash_app(db_path: str, output_dir: str, host="127.0.0.1", port=8050,
                  threads: int = 1, export_chunk_size: int | None = None,
-                 cache: bool = True):
+                 cache: bool = True, screen_root=None, import_screen: bool = False):
     global GLOBAL_DB_PATH, output_dir_default
     global EXPORT_THREADS, EXPORT_CHUNK_SIZE, COORDINATE_CACHE_ENABLED
     GLOBAL_DB_PATH = db_path
@@ -53,6 +59,12 @@ def run_dash_app(db_path: str, output_dir: str, host="127.0.0.1", port=8050,
     EXPORT_CHUNK_SIZE = _clamp_chunk_size(export_chunk_size)
     COORDINATE_CACHE_ENABLED = bool(cache)
     _coordinate_cache.clear()
+
+    if import_screen:
+        # Before anything reads the database: the import adds columns to it.
+        with _session_timer("bin_import_screen", output_dir, db_path):
+            _log_screen_import(import_screen_versions(db_path, screen_root))
+    set_screen_versions(resolve_screen_versions(db_path, screen_root))
 
     # Request lines go to stderr through the werkzeug logger. Copy them into
     # kmer-ord.log too, so the log records what the session actually did.
@@ -69,6 +81,84 @@ def run_dash_app(db_path: str, output_dir: str, host="127.0.0.1", port=8050,
     # Without threaded=True a one-thread server holds the export POST and the
     # status strip stays on "Export started…" until the file write finishes.
     app.run(host=host, port=port, debug=False, threaded=True)
+
+
+# Screened embedding versions usable in this session, keyed by ScreenVersion.key.
+# A key is used wherever a coordinate-system name is: panel ids, bins, columns.
+SCREEN_VERSIONS = {}
+
+
+def set_screen_versions(versions) -> None:
+    global SCREEN_VERSIONS
+    SCREEN_VERSIONS = dict(versions or {})
+
+
+def _is_tsv_version(coordinate_system) -> bool:
+    """True for a screened version that is read from its TSV, not the database."""
+    version = SCREEN_VERSIONS.get(coordinate_system)
+    return version is not None and not version.in_db
+
+
+def coordinate_system_label(coordinate_system) -> str:
+    """Name shown for an embedding: the method, plus hyperparameters for a screened version."""
+    version = SCREEN_VERSIONS.get(coordinate_system)
+    if version is None:
+        return str(coordinate_system)
+    return f"{version.method} · {_screen_version_option_label(version)}"
+
+
+def _screen_version_option_label(version) -> str:
+    """Hyperparameters; the normalisation is named only when a method has several."""
+    normalisations = {
+        other.normalisation for other in SCREEN_VERSIONS.values() if other.method == version.method
+    }
+    if len(normalisations) > 1:
+        return f"{version.normalisation} · {version.label}"
+    return version.label
+
+
+def screen_versions_by_method() -> dict:
+    grouped = {}
+    for version in SCREEN_VERSIONS.values():
+        grouped.setdefault(version.method, []).append(version)
+    return grouped
+
+
+def effective_coordinate_systems(selected_methods, version_values=None, version_ids=None) -> list:
+    """Embeddings to draw: for each selected method, its chosen versions.
+
+    ``version_values``/``version_ids`` are the per-method Hyperparameters
+    dropdowns. A method without a screen, or with nothing chosen, gives its
+    default embedding, so a database without a screen behaves as before.
+    """
+    if not selected_methods:
+        return []
+    if isinstance(selected_methods, str):
+        selected_methods = [selected_methods]
+    chosen = {}
+    for value, component_id in zip(version_values or [], version_ids or []):
+        if isinstance(value, str):
+            value = [value]
+        chosen[component_id["method"]] = [item for item in (value or []) if item]
+    systems = []
+    for method in selected_methods:
+        picks = [
+            pick for pick in chosen.get(method, [])
+            if pick == method or (pick in SCREEN_VERSIONS and SCREEN_VERSIONS[pick].method == method)
+        ]
+        for pick in picks or [method]:
+            if pick not in systems:
+                systems.append(pick)
+    return systems
+
+
+def _log_screen_import(summary) -> None:
+    grown = summary["bytes_after"] - summary["bytes_before"]
+    info(
+        f"Parameter screen import: {summary['imported']} imported, "
+        f"{summary['already_in_db']} already in the database, {summary['failed']} failed, "
+        f"in {format_duration(summary['seconds'])}; database grew by {format_bytes(max(grown, 0))}"
+    )
 
 
 def _clamp_chunk_size(chunk_size) -> int:
@@ -94,6 +184,15 @@ def _log_session_settings(db_path, output_dir, host, port):
     info(f"database      {db_path} ({db_size})")
     info(f"reads         {nr_reads:,}")
     info(f"embeddings    {', '.join(get_available_coordinate_systems(db_path)) or 'none'}")
+    if SCREEN_VERSIONS:
+        in_db = sum(1 for version in SCREEN_VERSIONS.values() if version.in_db)
+        per_method = ", ".join(
+            f"{method} {len(versions)}" for method, versions in sorted(screen_versions_by_method().items())
+        )
+        info(
+            f"screen        {len(SCREEN_VERSIONS)} versions ({per_method}); "
+            f"{in_db} in the database, {len(SCREEN_VERSIONS) - in_db} read from TSV"
+        )
     info(f"output        {output_dir}")
     info(f"export        {EXPORT_THREADS} reader thread(s), {EXPORT_CHUNK_SIZE} reads per chunk")
     info(f"plot cache    {'on' if COORDINATE_CACHE_ENABLED else 'off'}")
@@ -314,12 +413,14 @@ def get_cluster_columns(db_path):
 def get_available_coordinate_systems(db_path):
     conn = get_connection(db_path)
     try:
+        screened = screen_column_names(conn)
         cursor = conn.execute("PRAGMA table_info(coordinates);")
         coord_systems = [
             row["name"]
             for row in cursor.fetchall()
             if row["name"] not in ("sequence_id", "header", "id")
-            and not row["name"].lower().startswith("st_")]
+            and not row["name"].lower().startswith("st_")
+            and row["name"] not in screened]
     finally:
         conn.close()
     return coord_systems
@@ -392,14 +493,30 @@ class _CoordinateCache:
 
     def _load(self, db_path, coordinate_systems, feature_cols):
         """Read the missing columns in one pass and store them."""
-        missing_cs = [cs for cs in coordinate_systems if f"x_{cs}" not in self.columns]
+        missing_all = [cs for cs in coordinate_systems if f"x_{cs}" not in self.columns]
+        missing_tsv = [cs for cs in missing_all if _is_tsv_version(cs)]
+        missing_cs = [cs for cs in missing_all if cs not in missing_tsv]
         missing_features = [col for col in feature_cols if col not in self.columns]
-        if self.headers is not None and not missing_cs and not missing_features:
+        if self.headers is not None and not missing_all and not missing_features:
             return
+        if self.headers is None or missing_cs or missing_features:
+            self._load_from_db(db_path, missing_cs, missing_features)
+        for cs in missing_tsv:
+            started = time.perf_counter()
+            x, y = load_screen_coordinates(SCREEN_VERSIONS[cs], self.headers)
+            self.columns[f"x_{cs}"] = pd.Series(x)
+            self.columns[f"y_{cs}"] = pd.Series(y)
+            info(
+                f"Plot cache: loaded {coordinate_system_label(cs)} from "
+                f"{SCREEN_VERSIONS[cs].path.name} for {len(x):,} reads in "
+                f"{format_duration(time.perf_counter() - started)}"
+            )
+
+    def _load_from_db(self, db_path, missing_cs, missing_features):
         select = ["c.sequence_id AS header"]
         for cs in missing_cs:
-            select.append(f"ST_X(c.{cs}) AS x_{cs}")
-            select.append(f"ST_Y(c.{cs}) AS y_{cs}")
+            select.append(f'ST_X(c."{cs}") AS "x_{cs}"')
+            select.append(f'ST_Y(c."{cs}") AS "y_{cs}"')
         for col in missing_features:
             select.append(f'f."{col}" AS "{col}"')
         query = f"""SELECT {', '.join(select)}
@@ -531,9 +648,11 @@ def _load_coordinates_sql(db_path,
         select = ["c.sequence_id AS header"]
         cols = _requested_columns(feature_cols, filter_values)
 
+        tsv_systems = [cs for cs in coordinate_systems if _is_tsv_version(cs)]
+        coordinate_systems = [cs for cs in coordinate_systems if cs not in tsv_systems]
         for cs in coordinate_systems:
-            select.append(f"ST_X(c.{cs}) AS x_{cs}")
-            select.append(f"ST_Y(c.{cs}) AS y_{cs}")
+            select.append(f'ST_X(c."{cs}") AS "x_{cs}"')
+            select.append(f'ST_Y(c."{cs}") AS "y_{cs}"')
 
         cluster_col_set = set(CLUSTER_COLS) & cols
         feature_col_set = cols - cluster_col_set
@@ -576,6 +695,8 @@ def _load_coordinates_sql(db_path,
         for cs in coordinate_systems:
             df[f"x_{cs}"] = df[f"x_{cs}"].astype("float32")
             df[f"y_{cs}"] = df[f"y_{cs}"].astype("float32")
+        for cs in tsv_systems:
+            df[f"x_{cs}"], df[f"y_{cs}"] = load_screen_coordinates(SCREEN_VERSIONS[cs], df["header"])
 
         # Merge cluster columns via Python — both sides cast to str to avoid
         # INTEGER vs TEXT mismatches that silently break SQL JOINs.
@@ -657,7 +778,7 @@ def efficient_spatialite_export(db_path,
         poly_wkt = f"POLYGON(({coord_text}))"
         
         conds.append(
-            f"ST_Within(c.{cs}, ST_GeomFromText(?, ST_SRID(c.{cs})))"
+            f'ST_Within(c."{cs}", ST_GeomFromText(?, ST_SRID(c."{cs}")))'
         )
         params.append(poly_wkt)
         
@@ -670,6 +791,43 @@ def efficient_spatialite_export(db_path,
         conn.close()
 
     return df
+
+
+def in_memory_bin_rows(db_path, coordinate_system, polygon, filter_values=None):
+    """Rows of a bin drawn on an embedding that is not in the database.
+
+    Same result as efficient_spatialite_export: the reads that pass the
+    filters and lie inside the polygon, with the header and filter columns.
+    The polygon test runs on the coordinates held in memory.
+    """
+    df = load_coordinates_from_db(
+        db_path=db_path,
+        coordinate_systems=[coordinate_system],
+        feature_cols=None,
+        filter_values=filter_values,
+    )
+    pts = [(float(x), float(y)) for x, y in polygon]
+    if pts and pts[0] != pts[-1]:
+        pts = pts + [pts[0]]
+    xy = df[[f"x_{coordinate_system}", f"y_{coordinate_system}"]].to_numpy(dtype="float64")
+    mask = Path(pts).contains_points(xy) if len(pts) >= 4 else np.zeros(len(df), dtype=bool)
+    columns = ["header"] + sorted(
+        col for col in (filter_values or {}) if col in df.columns
+    )
+    return df.loc[mask, columns].reset_index(drop=True)
+
+
+def bin_rows(db_path, coordinate_system, polygon, filter_values=None):
+    """Reads in a bin, from the database when the embedding is stored there."""
+    if _is_tsv_version(coordinate_system):
+        return in_memory_bin_rows(db_path, coordinate_system, polygon, filter_values)
+    return efficient_spatialite_export(
+        db_path=db_path,
+        coordinate_systems=[coordinate_system],
+        polygons={coordinate_system: polygon},
+        feature_col=None,
+        filter_values=filter_values,
+    )
 
 
 def get_number_of_reads(db_path):
@@ -935,7 +1093,11 @@ def panel_legend_slot_style():
 
 
 def feature_panel_row_style(plots_per_row):
-    """Row of feature-comparison panels: title, plot and legend tracks shared by all columns."""
+    """Row of panels: title, plot and legend tracks shared by all columns.
+
+    A long title that wraps, or a long legend, then takes the same space in
+    every panel of the row and the plots stay the same size.
+    """
     return {
         "flex": "1 1 0",
         "minHeight": 0,
@@ -1438,7 +1600,7 @@ def _build_bin_list(bins_data):
                       style={"color": "#777", "fontSize": "0.75rem", "flexShrink": "0"}),
             html.Span("·", style=_sep),
             html.Span(
-                b["coordinate_system"],
+                coordinate_system_label(b["coordinate_system"]),
                 style={"fontSize": "0.78rem", "color": "#888", "whiteSpace": "nowrap"}
             ),
             html.Span("·", style=_sep),
@@ -1492,6 +1654,42 @@ def _build_bin_list(bins_data):
 ##############################
 # BUILD SIDEBAR
 ##############################
+def _screen_version_pickers(coord_opts):
+    """One Hyperparameters multi-select per method that has screened versions.
+
+    Hidden until the method is selected under Coordinate Systems. The value
+    of an entry is the embedding's key; the default embedding's is the method.
+    """
+    pickers = []
+    grouped = screen_versions_by_method()
+    for method in coord_opts:
+        versions = grouped.get(method)
+        if not versions:
+            continue
+        options = [{"label": "default", "value": method}] + [
+            {"label": _screen_version_option_label(version), "value": version.key}
+            for version in sorted(versions, key=lambda version: version.sort_key)
+        ]
+        pickers.append(
+            html.Div(
+                [
+                    dbc.Label(f"{method} hyperparameters", className="small mt-2"),
+                    dcc.Dropdown(
+                        id={"type": "screen-version", "method": method},
+                        options=options,
+                        value=[method],
+                        multi=True,
+                        searchable=True,
+                        placeholder="default",
+                    ),
+                ],
+                id={"type": "screen-version-wrapper", "method": method},
+                style={"display": "none"},
+            )
+        )
+    return pickers
+
+
 def build_dynamic_sidebar(feature_info):
     coord_opts = get_available_coordinate_systems(GLOBAL_DB_PATH)
 
@@ -1547,6 +1745,7 @@ def build_dynamic_sidebar(feature_info):
             searchable=False,
             placeholder="Select DR methods",
         ),
+        *_screen_version_pickers(coord_opts),
 
         html.Div([   # wrap so we can hide/show by mode
             dbc.Label("Color By", className="small mt-3"),
@@ -2094,6 +2293,8 @@ def populate_categorical_options(matching_id):
     State({'type': 'cat-checklist', 'column_name': ALL}, 'value'),
     State({'type': 'cat-checklist', 'column_name': ALL}, 'id'),
     State('px-spread-input', 'value'),
+    State({'type': 'screen-version', 'method': ALL}, 'value'),
+    State({'type': 'screen-version', 'method': ALL}, 'id'),
     prevent_initial_call=True
 )
 @_logged_action("bin_plot_update", "Plot update")
@@ -2105,10 +2306,14 @@ def update_multiple_coord_plots(
     all_min_vals, all_min_ids,
     all_max_vals, all_max_ids,
     all_cat_vals, all_cat_ids,
-    px_spread
+    px_spread,
+    version_values=None, version_ids=None,
 ):
     if not selected_coords:
         return [], "", None
+    selected_methods = [selected_coords] if isinstance(selected_coords, str) else list(selected_coords)
+    # Each chosen hyperparameter version is drawn as its own embedding.
+    selected_coords = effective_coordinate_systems(selected_methods, version_values, version_ids)
 
     triggered = ctx.triggered_id
     cache_base = (triggered == 'update-plots-button')
@@ -2133,20 +2338,24 @@ def update_multiple_coord_plots(
     panel_specs = []
 
     if plot_mode == "feature-comparison":
-        if not selected_coords or len(selected_coords) != 1 or not selected_features:
+        if not selected_coords or len(selected_methods) != 1 or not selected_features:
             return [], "Select exactly one coordinate system and one or more features.", None
 
-        cs = selected_coords[0]
-        for feat in selected_features:
-            panel_specs.append({
-                "panel_id": f"{cs}__{feat}",
-                "coordinate_system": cs,
-                "feature": feat,
-                "title": _feature_panel_title(feat),
-            })
+        # One row of feature panels per chosen version of the embedding.
+        for cs in selected_coords:
+            for feat in selected_features:
+                title = _feature_panel_title(feat)
+                if len(selected_coords) > 1:
+                    title = f"{title} · {coordinate_system_label(cs)}"
+                panel_specs.append({
+                    "panel_id": f"{cs}__{feat}",
+                    "coordinate_system": cs,
+                    "feature": feat,
+                    "title": title,
+                })
 
         feature_cols_to_load = list(selected_features)
-        coord_systems_to_load = [cs]
+        coord_systems_to_load = list(selected_coords)
 
     else:
         if not selected_coords:
@@ -2157,7 +2366,7 @@ def update_multiple_coord_plots(
                 "panel_id": cs,
                 "coordinate_system": cs,
                 "feature": selected_feature,
-                "title": cs,
+                "title": coordinate_system_label(cs),
             })
 
         feature_cols_to_load = [selected_feature] if selected_feature else None
@@ -2171,7 +2380,7 @@ def update_multiple_coord_plots(
     )
     _note_action(
         mode=plot_mode,
-        embeddings="+".join(coord_systems_to_load),
+        embeddings="+".join(coordinate_system_label(cs) for cs in coord_systems_to_load),
         colour="+".join(
             DENSITY_LABEL if feature == DENSITY_FEATURE else str(feature)
             for feature in (feature_cols_to_load or [])
@@ -2190,6 +2399,9 @@ def update_multiple_coord_plots(
         plots_per_row = 2
     else:
         plots_per_row = 3
+    if plot_mode == "feature-comparison" and len(selected_coords) > 1:
+        # Keep each version's features on one row so rows compare versions.
+        plots_per_row = min(len(selected_features), 3)
 
     rows = ceil(n_plots / plots_per_row)
     row_comps = []
@@ -2297,7 +2509,11 @@ def update_multiple_coord_plots(
                 }
             )
 
-            if plot_mode == "feature-comparison":
+            # With several versions of the embedding every row shows the same
+            # features, so the legends are drawn once, under the last row.
+            # That only holds while one version fills exactly one row.
+            legends_once = len(selected_coords) > 1 and len(selected_features or []) <= 3
+            if plot_mode == "feature-comparison" and (not legends_once or r == rows - 1):
                 # assumes create_panel_legend always returns (component, type)
                 panel_legend, panel_legend_type = create_panel_legend(
                     df=df,
@@ -2346,11 +2562,7 @@ def update_multiple_coord_plots(
                         ) if panel_legend is not None else html.Div()
                     ],
                     width=col_width,
-                    style=feature_panel_col_style() if plot_mode == "feature-comparison" else {
-                        "display": "flex",
-                        "flexDirection": "column",
-                        "minHeight": 0,
-                    }
+                    style=feature_panel_col_style(),
                 )
             )
 
@@ -2362,10 +2574,7 @@ def update_multiple_coord_plots(
                 cols,
                 justify="center",
                 #className="mb-2",
-                style=feature_panel_row_style(plots_per_row) if plot_mode == "feature-comparison" else {
-                    "flex": "1 1 0",
-                    "minHeight": 0,
-                }
+                style=feature_panel_row_style(plots_per_row),
             )
         )
 
@@ -2513,6 +2722,22 @@ def toggle_plot_mode_ui(plot_mode):
         return {"display": "none"}, {"display": "block"}, False   # single DR in feature mode
     return {"display": "block"}, {"display": "none"}, True        # multi DR in DR mode
 
+@app.callback(
+    Output({"type": "screen-version-wrapper", "method": ALL}, "style"),
+    Input("coordinate-systems-checklist", "value"),
+    State({"type": "screen-version-wrapper", "method": ALL}, "id"),
+)
+def toggle_screen_version_pickers(selected_methods, wrapper_ids):
+    """Show the Hyperparameters picker of each selected method."""
+    if isinstance(selected_methods, str):
+        selected_methods = [selected_methods]
+    selected = set(selected_methods or [])
+    return [
+        {"display": "block"} if wrapper_id["method"] in selected else {"display": "none"}
+        for wrapper_id in wrapper_ids
+    ]
+
+
 ##############################
 # CLEAN PLOTS CALLBACK  - triggering button returns all plots to the state they were last time Update Plots was used.
 ##############################
@@ -2567,8 +2792,13 @@ def overlay_points(
     for vals, i in zip(all_cat_vals, all_cat_ids):
         fv.setdefault(i["column_name"], {"min": None, "max": None, "cat": []})["cat"] = vals
 
-    if isinstance(selected_coords, str):   
-        selected_coords = [selected_coords]
+    # The drawn panels say which embeddings (and screened versions) are in
+    # use; the dropdown only names the methods.
+    selected_coords = list(dict.fromkeys(
+        graph_id["coordinate_system"] for graph_id in all_plot_ids
+    ))
+    if not selected_coords:
+        return []
 
     df = load_coordinates_from_db(
         db_path=GLOBAL_DB_PATH,
@@ -2588,7 +2818,9 @@ def overlay_points(
             mask = path.contains_points(df[[xcol, ycol]].values)
             headers.update(df.loc[mask, 'header'])
 
-    _note_action(embeddings="+".join(selected_coords or []), rows=len(headers))
+    _note_action(
+        embeddings="+".join(coordinate_system_label(cs) for cs in selected_coords), rows=len(headers)
+    )
     return list(headers)
 
 
@@ -2973,7 +3205,7 @@ def _export_bin(bin_entry, bin_index, n_bins, db_path, output_dir, chunk_size, t
     filters = _format_bin_filters(bin_entry.get("filters")) or "none"
     _note_export_progress(
         (
-            f"Bin {bin_index}/{n_bins} '{name}': {coordinate_system}, "
+            f"Bin {bin_index}/{n_bins} '{name}': {coordinate_system_label(coordinate_system)}, "
             f"{len(polygon)} polygon points, filters: {filters}"
         ),
         stage="bin",
@@ -2982,13 +3214,7 @@ def _export_bin(bin_entry, bin_index, n_bins, db_path, output_dir, chunk_size, t
     )
 
     started = time.perf_counter()
-    df_filt = efficient_spatialite_export(
-        db_path=db_path,
-        coordinate_systems=[coordinate_system],
-        polygons={coordinate_system: polygon},
-        feature_col=None,
-        filter_values=bin_entry.get("filters"),
-    )
+    df_filt = bin_rows(db_path, coordinate_system, polygon, bin_entry.get("filters"))
     _note_export_progress(
         (
             f"Bin '{name}': spatial query finished in "
@@ -3269,7 +3495,7 @@ def handle_bin_operations(
             bin_name_value = ""
             _note_action(
                 label="bin_create", title="Bin created", name=bin_name,
-                embedding=active_cs, polygon_points=len(polygon),
+                embedding=coordinate_system_label(active_cs), polygon_points=len(polygon),
                 filters=_format_bin_filters(fv) or "none",
             )
 
@@ -3303,7 +3529,7 @@ def handle_bin_operations(
             mask = path.contains_points(df_master[[xcol, ycol]].values)
 
             _note_action(
-                label="bin_inspect", title="Bin inspected", embedding=active_cs,
+                label="bin_inspect", title="Bin inspected", embedding=coordinate_system_label(active_cs),
                 polygon_points=len(pts), rows=int(mask.sum()),
             )
             if mask.any():

@@ -592,9 +592,28 @@ class SpatialiteDatabase(Operation):
     requires = ["fasta", "merged_features", "dr_embeddings"]
     produces = ["database"]
 
-    def __init__(self, db_name="kmerord.sqlite", preserve_fastq: bool = True):
+    def __init__(self, db_name="kmerord.sqlite", preserve_fastq: bool = True,
+                 screen_to_db: bool = False):
         self.db_name = db_name
         self.preserve_fastq = preserve_fastq
+        # Also store the parameter-screen embeddings found beside the database.
+        self.screen_to_db = screen_to_db
+
+    def _import_screen(self, context, output_path):
+        if not self.screen_to_db:
+            return
+        from kmer_ord.io.screen_embeddings import import_screen_versions
+        from kmer_ord.utils.logging_utils import info, warn
+
+        with context.benchmark_timer("db_screen_embeddings"):
+            summary = import_screen_versions(output_path)
+        if not summary["found"]:
+            warn("--screen-to-db: no parameter-screen embeddings found beside the database.")
+            return
+        info(
+            f"Parameter screen in database: {summary['imported']} imported, "
+            f"{summary['already_in_db']} already there, {summary['failed']} failed."
+        )
 
     def run(self, context):
         import pandas as pd
@@ -610,6 +629,8 @@ class SpatialiteDatabase(Operation):
         output_path = context.output_dir / self.db_name
 
         if output_path.exists() and not context.force:
+            # The import skips what the database already holds.
+            self._import_screen(context, output_path)
             context.register("database", output_path)
             return
 
@@ -674,6 +695,7 @@ class SpatialiteDatabase(Operation):
                 populate_coordinates_table(conn, coords_df, methods)
 
             conn.close()
+            self._import_screen(context, output_path)
             context.register("database", output_path)
 
 
