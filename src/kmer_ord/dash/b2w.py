@@ -1292,9 +1292,9 @@ def _status_bar(msg: str):
         or "fasta chunk" in msg_lower
         or msg_lower.startswith("bin ")
     )
-    if "fail" in msg_lower or "already running" in msg_lower:
+    if "fail" in msg_lower or "already running" in msg_lower or "was not renamed" in msg_lower:
         accent, text_col = "#7b3f00", "#ffcc80"   # amber
-    elif "successfully" in msg_lower or "exported" in msg_lower:
+    elif "successfully" in msg_lower or "exported" in msg_lower or "' renamed to '" in msg_lower:
         accent, text_col = "#2e7d32", "#a5d6a7"   # green
     elif ("found" in msg_lower and "0 points" not in msg_lower) or in_progress:
         accent, text_col = "#1565c0", "#90caf9"   # blue
@@ -1334,8 +1334,49 @@ def _format_bin_filters(fv):
     return "  ·  ".join(parts)
 
 
+def _bin_name_error(name, other_names):
+    """Why ``name`` cannot be used for a bin, or None when it can.
+
+    The name becomes the exported file names, so it may not hold a path
+    separator. ``other_names`` are the names of the other bins.
+    """
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return "Please provide a bin name."
+    if "/" in cleaned or "\\" in cleaned:
+        return "A bin name cannot contain '/' or '\\'."
+    if cleaned in {str(other).strip() for other in other_names}:
+        return f"A bin named '{cleaned}' already exists. Choose a different name."
+    return None
+
+
+def rename_bin(bins_data, index, new_name):
+    """Rename one bin. Returns (bins_data, message, renamed).
+
+    ``bins_data`` is returned unchanged when the name is rejected or is the
+    same as before. Only the name changes: polygon, embedding and filters stay.
+    """
+    bins_data = list(bins_data or [])
+    if not 0 <= index < len(bins_data):
+        return bins_data, "That bin no longer exists.", False
+    old_name = bins_data[index]["bin_name"]
+    cleaned = (new_name or "").strip()
+    if cleaned == old_name:
+        return bins_data, "", False
+    others = [b["bin_name"] for i, b in enumerate(bins_data) if i != index]
+    error = _bin_name_error(cleaned, others)
+    if error:
+        return bins_data, f"Bin '{old_name}' was not renamed. {error}", False
+    bins_data[index] = {**bins_data[index], "bin_name": cleaned}
+    return bins_data, f"Bin '{old_name}' renamed to '{cleaned}'.", True
+
+
 def _build_bin_list(bins_data):
-    """Render a compact single-line list of bins for the main panel."""
+    """Render a compact single-line list of bins for the main panel.
+
+    Each name is a text box: edit it and press Enter (or click away) to rename
+    the bin before exporting.
+    """
     if not bins_data:
         return None
 
@@ -1353,11 +1394,15 @@ def _build_bin_list(bins_data):
     _sep = {"color": "#444", "fontSize": "0.75rem", "flexShrink": "0"}
 
     header = html.Div(
-        "Bins",
+        [
+            html.Span("Bins", style={"textTransform": "uppercase", "letterSpacing": "1px"}),
+            html.Span(
+                "  ·  click a name to rename it, then press Enter",
+                style={"color": "#888"},
+            ),
+        ],
         style={
             "fontSize": "0.7rem",
-            "textTransform": "uppercase",
-            "letterSpacing": "1px",
             "color": "#555",
             "marginBottom": "6px",
         }
@@ -1369,10 +1414,28 @@ def _build_bin_list(bins_data):
         filter_str  = _format_bin_filters(b.get("filters", {}))
 
         label_parts = [
-            html.Span(
-                b["bin_name"],
-                style={"fontWeight": "600", "fontSize": "0.82rem", "color": "#ddd", "whiteSpace": "nowrap"}
+            dcc.Input(
+                id={"type": "bin-name-edit", "index": idx},
+                type="text",
+                value=b["bin_name"],
+                debounce=True,          # commit on Enter or when focus leaves
+                spellCheck=False,
+                style={
+                    "fontWeight": "600",
+                    "fontSize": "0.82rem",
+                    "color": "#ddd",
+                    "backgroundColor": "transparent",
+                    "border": "none",
+                    "borderBottom": "1px dashed #666",
+                    "outline": "none",
+                    "padding": "0 2px",
+                    "width": f"{max(len(str(b['bin_name'])), 6) + 2}ch",
+                    "maxWidth": "50%",
+                    "flex": "0 0 auto",
+                },
             ),
+            html.Span("✎", title="Click the name to rename this bin",
+                      style={"color": "#777", "fontSize": "0.75rem", "flexShrink": "0"}),
             html.Span("·", style=_sep),
             html.Span(
                 b["coordinate_system"],
@@ -3181,11 +3244,9 @@ def handle_bin_operations(
             if sel and 'lassoPoints' in sel
         ]
 
-        existing_names = {b["bin_name"] for b in bins_data}
-        if not bin_name or bin_name.strip() == "":
-            error_message = "Please provide a bin name."
-        elif bin_name.strip() in existing_names:
-            error_message = f"A bin named '{bin_name.strip()}' already exists. Choose a different name."
+        name_error = _bin_name_error(bin_name, [b["bin_name"] for b in bins_data])
+        if name_error:
+            error_message = name_error
         elif len(active_lassos) == 0:
             error_message = "Please create a lasso selection before creating a bin."
         elif len(active_lassos) > 1:
@@ -3197,6 +3258,7 @@ def handle_bin_operations(
                 active_sel['lassoPoints']['y']
             ))
 
+            bin_name = bin_name.strip()
             bins_data.append({
                 "bin_name": bin_name,
                 "filters": fv,
@@ -3318,6 +3380,31 @@ def remove_bin(n_clicks_list, bins_data):
         info(f"Bin removed: name={bins_data[idx].get('bin_name')}")
         bins_data = [b for i, b in enumerate(bins_data) if i != idx]
     return bins_data, _build_bin_list(bins_data)
+
+
+@app.callback(
+    Output('bins-store', 'data', allow_duplicate=True),
+    Output('bin-list-container', 'children', allow_duplicate=True),
+    Output('error-message', 'children', allow_duplicate=True),
+    Input({'type': 'bin-name-edit', 'index': ALL}, 'value'),
+    State('bins-store', 'data'),
+    prevent_initial_call=True,
+)
+def rename_bin_from_list(_values, bins_data):
+    """Rename a bin when its name box in the bin list is edited."""
+    from dash.exceptions import PreventUpdate
+    triggered = ctx.triggered_id
+    if not triggered or not ctx.triggered:
+        raise PreventUpdate
+    new_name = ctx.triggered[0]["value"]
+    bins_data, message, renamed = rename_bin(bins_data, triggered["index"], new_name)
+    if not message:
+        # Same name as stored: the list was just redrawn, nothing was edited.
+        raise PreventUpdate
+    if renamed:
+        info(f"Bin renamed: {message}")
+    # Redraw the list either way, so a rejected name goes back to the old one.
+    return bins_data, _build_bin_list(bins_data), _status_bar(message)
 
 
 if __name__ == "__main__":
