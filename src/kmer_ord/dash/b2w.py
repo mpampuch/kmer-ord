@@ -849,7 +849,7 @@ def _fire_css_gradient(stops=8):
 def _density_legend(compact=True):
     """Fire scale for density shading.
 
-    compact is one row (labels plus bar) so it fits the 40px feature-comparison
+    compact is one row (labels plus bar) for the feature-comparison legend
     slot. The shared DR-comparison legend adds the eq_hist caption.
     """
     label_style = {
@@ -901,6 +901,75 @@ def _density_legend(compact=True):
     )
 
 
+# Per-panel legends grow to show every entry. A row of panels is a grid whose
+# legend track is as tall as its longest legend, so the plots in the row stay
+# the same size. Past the cap a legend scrolls instead of being cut off.
+PANEL_LEGEND_MIN_HEIGHT = "40px"     # per-panel legend area in feature comparison
+PANEL_LEGEND_MAX_HEIGHT = "180px"
+PANEL_LEGEND_TOP_PAD = "10px"        # same distance from plot to legend for all legend types
+SHARED_LEGEND_MAX_HEIGHT = "130px"   # shared legend under the DR-comparison plots
+
+# Standard scrollbar properties, set inline because the package does not ship
+# its assets folder. Without a colour the bar is near-invisible on the dark page.
+LEGEND_SCROLL_STYLE = {
+    "overflowY": "auto",
+    "overflowX": "hidden",
+    "scrollbarWidth": "thin",
+    "scrollbarColor": "#999 #2a2a2a",
+}
+
+
+def panel_legend_slot_style():
+    """Style of the legend area under one panel: content height up to a cap, then scroll."""
+    return {
+        "flex": "0 0 auto",
+        "minHeight": PANEL_LEGEND_MIN_HEIGHT,
+        "maxHeight": PANEL_LEGEND_MAX_HEIGHT,
+        "marginTop": "0px",
+        "paddingTop": PANEL_LEGEND_TOP_PAD,
+        "display": "flex",
+        "justifyContent": "center",
+        "alignItems": "flex-start",
+        **LEGEND_SCROLL_STYLE,
+    }
+
+
+def feature_panel_row_style(plots_per_row):
+    """Row of feature-comparison panels: title, plot and legend tracks shared by all columns."""
+    return {
+        "flex": "1 1 0",
+        "minHeight": 0,
+        "display": "grid",
+        "gridTemplateColumns": f"repeat({plots_per_row}, minmax(0, 1fr))",
+        "gridTemplateRows": "auto minmax(0, 1fr) auto",
+    }
+
+
+def feature_panel_col_style():
+    """One panel column that places its title, plot and legend on the row's shared tracks."""
+    return {
+        "display": "grid",
+        "gridTemplateRows": "subgrid",
+        "gridRow": "span 3",
+        "width": "auto",
+        "maxWidth": "none",
+        "minHeight": 0,
+        "minWidth": 0,
+    }
+
+
+def shared_legend_container_style():
+    """Style of the shared legend under the plots; long legends scroll."""
+    return {
+        "textAlign": "center",
+        "marginTop": "10px",
+        "marginBottom": "20px",
+        "flex": "0 0 auto",
+        "maxHeight": SHARED_LEGEND_MAX_HEIGHT,
+        **LEGEND_SCROLL_STYLE,
+    }
+
+
 # Small per-panel legend for feature comparison mode.
 def create_panel_legend(df, feature_name, continuous_palette, categorical_palette):
     """
@@ -937,7 +1006,7 @@ def create_panel_legend(df, feature_name, continuous_palette, categorical_palett
                             "border": "1px solid #444", "verticalAlign": "middle",
                         }),
                         html.Span(label, style={"verticalAlign": "middle", "fontSize": "0.72rem"})
-                    ], style={"display": "inline-block", "marginRight": "10px", "marginBottom": "3px"})
+                    ], title=label, style={"display": "inline-block", "marginRight": "10px", "marginBottom": "3px"})
                 )
             noise_note = " (grey = noise)" if noise_present else ""
             items.insert(0, html.Div(
@@ -1021,6 +1090,8 @@ def create_panel_legend(df, feature_name, continuous_palette, categorical_palett
                     orientation='h',
                     x=0.5,
                     xanchor='center',
+                    y=0.5,
+                    yanchor='middle',
                     thickness=10,
                     len=0.9,
                 ),
@@ -1033,8 +1104,8 @@ def create_panel_legend(df, feature_name, continuous_palette, categorical_palett
         legend_fig.update_xaxes(visible=False)
         legend_fig.update_yaxes(visible=False)
         legend_fig.update_layout(
-            margin=dict(l=20, r=20, t=8, b=8),
-            height=95,
+            margin=dict(l=20, r=20, t=0, b=0),
+            height=60,
             paper_bgcolor='rgba(0,0,0,0)',
             plot_bgcolor='rgba(0,0,0,0)',
             font=dict(color='white')
@@ -1044,7 +1115,7 @@ def create_panel_legend(df, feature_name, continuous_palette, categorical_palett
             dcc.Graph(
                 figure=legend_fig,
                 config={"displayModeBar": False},
-                style={"height": "95px", "width": "100%"}
+                style={"height": "60px", "width": "100%"}
             ),
             "continuous"
         )
@@ -1083,6 +1154,7 @@ def create_panel_legend(df, feature_name, continuous_palette, categorical_palett
                         style={"verticalAlign": "middle", "fontSize": "0.72rem"}
                     )
                 ],
+                title=str(cat),
                 style={
                     "display": "inline-block",
                     "marginRight": "10px",
@@ -1758,12 +1830,7 @@ def build_layout():
                                             ),
                                             html.Div(
                                                 id='color-legend-container',
-                                                style={
-                                                    "textAlign": "center",
-                                                    "marginTop": "10px",
-                                                    "marginBottom": "20px",
-                                                    "flex": "0 0 auto",
-                                                }
+                                                style=shared_legend_container_style()
                                             ),
                                         ],
                                         style={
@@ -2065,9 +2132,6 @@ def update_multiple_coord_plots(
     row_comps = []
     serialized_rows = []
 
-    PANEL_LEGEND_SLOT_HEIGHT = "40px"   #  fixed equal legend area for all feature-comparison panels
-    PANEL_LEGEND_TOP_PAD = "10px"        #  same distance from plot to legend for all legend types
-
     for r in range(rows):
         slice_panels = panel_specs[r * plots_per_row:(r + 1) * plots_per_row]
         cols = []
@@ -2214,22 +2278,12 @@ def update_multiple_coord_plots(
                         # fixed legend slot + same padding/margins for continuous and categorical
                         html.Div(
                             panel_legend,
-                            style={
-                                "flex": "0 0 auto",
-                                "height": PANEL_LEGEND_SLOT_HEIGHT,
-                                "minHeight": PANEL_LEGEND_SLOT_HEIGHT,
-                                "maxHeight": PANEL_LEGEND_SLOT_HEIGHT,
-                                "marginTop": "0px",
-                                "paddingTop": PANEL_LEGEND_TOP_PAD,
-                                "display": "flex",
-                                "justifyContent": "center",
-                                "alignItems": "flex-start",
-                                "overflow": "hidden",
-                            }
+                            className="panel-legend-slot",
+                            style=panel_legend_slot_style(),
                         ) if panel_legend is not None else html.Div()
                     ],
                     width=col_width,
-                    style={
+                    style=feature_panel_col_style() if plot_mode == "feature-comparison" else {
                         "display": "flex",
                         "flexDirection": "column",
                         "minHeight": 0,
@@ -2245,7 +2299,7 @@ def update_multiple_coord_plots(
                 cols,
                 justify="center",
                 #className="mb-2",
-                style={
+                style=feature_panel_row_style(plots_per_row) if plot_mode == "feature-comparison" else {
                     "flex": "1 1 0",
                     "minHeight": 0,
                 }
@@ -2342,6 +2396,7 @@ def update_multiple_coord_plots(
                                     ),
                                     html.Span(str(cat), style={"verticalAlign": "middle"})
                                 ],
+                                title=str(cat),
                                 style={
                                     "display": "inline-block",
                                     "marginRight": "12px",
