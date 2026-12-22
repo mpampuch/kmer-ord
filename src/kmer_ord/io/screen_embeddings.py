@@ -25,6 +25,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from kmer_ord.dr.params_record import record_for_embedding, record_path_for
+from kmer_ord.io.embedding_params import store_params_record
 from kmer_ord.utils.logging_utils import info, warn
 
 SCREEN_TABLE = "screen_embeddings"
@@ -304,6 +306,10 @@ def _import_pass(conn, versions, headers, rowids) -> None:
              version.axis2_name, version.axis2_value,
              str(version.path) if version.path else None),
         )
+        # The version's full hyperparameter record, when kmer-ord wrote one.
+        record = record_for_embedding(version.path) if version.path else None
+        if record is not None:
+            store_params_record(conn, version.key, record, source_file=record_path_for(version.path))
 
 
 def import_screen_versions(db_path, screen_root=None, versions=None, report=info) -> dict:

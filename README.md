@@ -114,6 +114,16 @@ The binner takes a screened version from the database when it is stored there, a
 
 Stored versions are indexed POINT columns of `coordinates`, listed in the `screen_embeddings` table. They cost about 115 bytes per read per version: importing 70 versions for 437k reads took 3 minutes and grew a 13.9 GB database by 3.6 GB.
 
+#### Embedding hyperparameters
+
+Every embedding kmer-ord makes gets a record of its hyperparameters, so the values behind a `default` embedding are never a guess:
+
+- **Record file:** `<embedding>.params.json` beside each embedding TSV, for the default embedding in `dr/<normalisation>/<method>/` and for every screened one in `parameter_screen/`. It holds the scale preset asked for and the one used (`--scale auto` picks a preset from the number of sequences), the values kmer-ord set, the full settings the fitted model reports (library defaults included), the library version and the kmer-ord commit.
+- **Database:** `build-db` copies the records of the embeddings it stores into the `embedding_params` table.
+- **Logs:** the embedding step prints the preset and all settings, and the `input_args` column of `benchmarking/benchmark_log.tsv` carries them for each embedding row.
+- **Binner:** the picker's first entry reads `default (n_neighbors=200 · FP_ratio=5)`, naming the method's two screened parameters. Panel titles, the bin list and `kmer-ord.log` use the same name, and hovering a picker entry shows every setting. An embedding made before records existed reads `default (not recorded)`.
+- **Static plots:** `visualise` writes `plots/embeddings/embedding_hyperparameters.tsv`, one row per embedding.
+
 ### Static plots
 
 ```bash

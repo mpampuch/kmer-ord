@@ -694,6 +694,15 @@ class SpatialiteDatabase(Operation):
                 methods = create_coordinates_table(conn, coords_df)
                 populate_coordinates_table(conn, coords_df, methods)
 
+                # How each stored embedding was made, when kmer-ord recorded it.
+                from kmer_ord.io.embedding_params import store_default_records
+                from kmer_ord.utils.logging_utils import info as _info
+                recorded = store_default_records(conn, embedding_files, methods)
+                _info(
+                    f"Embedding hyperparameters recorded in the database for "
+                    f"{recorded} of {len(methods)} embedding(s)."
+                )
+
             conn.close()
             self._import_screen(context, output_path)
             context.register("database", output_path)
