@@ -114,11 +114,40 @@ def _connect_spatialite(db_path: Path):
     return conn
 
 
+def _report_embedding_hyperparameters(db_path, methods, output_root) -> None:
+    """Say which hyperparameters each plotted embedding used.
+
+    Logs one line per embedding and writes embedding_hyperparameters.tsv
+    beside the plots. An embedding made before kmer-ord kept records is
+    listed as not recorded.
+    """
+    from kmer_ord.dr.params_record import full_params_text
+    from kmer_ord.io.embedding_params import resolve_embedding_params, write_params_table
+    from kmer_ord.io.screen_embeddings import resolve_screen_versions
+
+    try:
+        versions = resolve_screen_versions(db_path)
+        records = resolve_embedding_params(db_path, screen_versions=versions)
+    except Exception as exc:
+        warn(f"Embedding hyperparameters could not be read ({type(exc).__name__}: {exc})")
+        return
+    screen_columns = set(versions)
+    defaults = [method for method in methods if method not in screen_columns]
+    for method in defaults:
+        text = full_params_text(records.get(method)) or "hyperparameters not recorded"
+        info(f"embedding {method}: {text}")
+    ordered = defaults + sorted(versions, key=lambda key: versions[key].sort_key)
+    out_path = write_params_table(records, ordered, Path(output_root) / "embedding_hyperparameters.tsv")
+    info(f"Saved : {out_path}")
+
+
 def plot_embeddings_from_db(db_path: Path, output_root: Path, mode: str = "all"):
     conn = _connect_spatialite(db_path)
     methods = _discover_geometry_methods(conn)
     if not methods:
         return
+
+    _report_embedding_hyperparameters(db_path, methods, output_root)
 
     features_df = _load_features(conn)
     cluster_df = _load_clusters(conn)

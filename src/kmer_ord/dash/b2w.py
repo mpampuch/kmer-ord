@@ -32,6 +32,8 @@ from kmer_ord.vis.categorical_palettes import (
     categorical_hex_colors,
 )
 from kmer_ord.vis.embedding_plots import NA_COLOR, NA_LABEL
+from kmer_ord.dr.params_record import all_params, full_params_text, screened_axes_label
+from kmer_ord.io.embedding_params import resolve_embedding_params
 from kmer_ord.io.screen_embeddings import (
     import_screen_versions,
     load_screen_coordinates,
@@ -65,6 +67,7 @@ def run_dash_app(db_path: str, output_dir: str, host="127.0.0.1", port=8050,
         with _session_timer("bin_import_screen", output_dir, db_path):
             _log_screen_import(import_screen_versions(db_path, screen_root))
     set_screen_versions(resolve_screen_versions(db_path, screen_root))
+    set_embedding_params(resolve_embedding_params(db_path, screen_root, SCREEN_VERSIONS))
 
     # Request lines go to stderr through the werkzeug logger. Copy them into
     # kmer-ord.log too, so the log records what the session actually did.
@@ -93,6 +96,39 @@ def set_screen_versions(versions) -> None:
     SCREEN_VERSIONS = dict(versions or {})
 
 
+# Hyperparameter records of the embeddings, keyed like SCREEN_VERSIONS plus
+# one entry per default embedding under its method name. An embedding made
+# before kmer-ord wrote records has no entry.
+EMBEDDING_PARAMS = {}
+
+PARAMS_NOT_RECORDED = "hyperparameters not recorded"
+
+
+def set_embedding_params(records) -> None:
+    global EMBEDDING_PARAMS
+    EMBEDDING_PARAMS = dict(records or {})
+
+
+def default_option_label(method) -> str:
+    """Picker entry of a method's default embedding, naming its screened parameters.
+
+    ``default (n_neighbors=200 · FP_ratio=5)`` when a record exists. A method
+    with no screened parameters is plain ``default``. Without a record the
+    values are unknown and the entry says so.
+    """
+    record = EMBEDDING_PARAMS.get(method)
+    if record is None:
+        return "default (not recorded)"
+    axes = screened_axes_label(method, all_params(record))
+    return f"default ({axes})" if axes else "default"
+
+
+def embedding_params_text(coordinate_system) -> str:
+    """Every recorded setting of an embedding on one line, for hover text and logs."""
+    text = full_params_text(EMBEDDING_PARAMS.get(coordinate_system))
+    return text or PARAMS_NOT_RECORDED
+
+
 def _is_tsv_version(coordinate_system) -> bool:
     """True for a screened version that is read from its TSV, not the database."""
     version = SCREEN_VERSIONS.get(coordinate_system)
@@ -103,6 +139,8 @@ def coordinate_system_label(coordinate_system) -> str:
     """Name shown for an embedding: the method, plus hyperparameters for a screened version."""
     version = SCREEN_VERSIONS.get(coordinate_system)
     if version is None:
+        if coordinate_system in EMBEDDING_PARAMS:
+            return f"{coordinate_system} · {default_option_label(coordinate_system)}"
         return str(coordinate_system)
     return f"{version.method} · {_screen_version_option_label(version)}"
 
@@ -183,7 +221,10 @@ def _log_session_settings(db_path, output_dir, host, port):
         db_size = "unknown size"
     info(f"database      {db_path} ({db_size})")
     info(f"reads         {nr_reads:,}")
-    info(f"embeddings    {', '.join(get_available_coordinate_systems(db_path)) or 'none'}")
+    default_systems = get_available_coordinate_systems(db_path)
+    info(f"embeddings    {', '.join(default_systems) or 'none'}")
+    for method in default_systems:
+        info(f"  {method:<11} {embedding_params_text(method)}")
     if SCREEN_VERSIONS:
         in_db = sum(1 for version in SCREEN_VERSIONS.values() if version.in_db)
         per_method = ", ".join(
@@ -1666,8 +1707,16 @@ def _screen_version_pickers(coord_opts):
         versions = grouped.get(method)
         if not versions:
             continue
-        options = [{"label": "default", "value": method}] + [
-            {"label": _screen_version_option_label(version), "value": version.key}
+        options = [{
+            "label": default_option_label(method),
+            "value": method,
+            "title": embedding_params_text(method),
+        }] + [
+            {
+                "label": _screen_version_option_label(version),
+                "value": version.key,
+                "title": embedding_params_text(version.key),
+            }
             for version in sorted(versions, key=lambda version: version.sort_key)
         ]
         pickers.append(

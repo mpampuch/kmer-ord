@@ -4,6 +4,12 @@ import pandas as pd
 from pathlib import Path
 from kmer_ord.utils.logging_utils import section, info, warn, divider, console
 from kmer_ord.utils.benchmark import BenchmarkTimer
+from kmer_ord.dr.params_record import (
+    effective_params,
+    library_of,
+    screened_axes_label,
+    write_params_record,
+)
 
 
 def _dr_timer(label, log_dir, script_name=None, **kwargs):
@@ -147,6 +153,30 @@ def _maybe_disable_internal_pca(params: dict, n_feat: int) -> dict:
     if n_feat <= 100:
         kwargs["apply_pca"] = False
     return kwargs
+
+
+def default_set_params(method: str, scale: str, n_feat: int) -> dict:
+    """Hyperparameters kmer-ord passes for a default embedding at a scale preset.
+
+    The preset from DR_HYPERPARAMS, plus apply_pca=False for TriMAP, PaCMAP
+    and LocalMAP when the input already has 100 features or fewer. Anything
+    not listed here is left to the library's own default.
+    """
+    method = method.lower()
+    params = DR_HYPERPARAMS.get(method, {}).get(scale, {})
+    if method in {"trimap", "pacmap", "localmap"}:
+        return _maybe_disable_internal_pca(params, n_feat)
+    return dict(params)
+
+
+def _params_line(params: dict) -> str:
+    return "  ".join(f"{k}={v}" for k, v in params.items())
+
+
+def _default_args_text(method: str, scale: str, n_feat: int) -> str:
+    """A default embedding's preset and set hyperparameters, for the benchmark log."""
+    set_params = default_set_params(method, scale, n_feat)
+    return "  ".join(part for part in (f"scale={scale}", _params_line(set_params)) if part)
 
 
 def _library_verbose_kwargs(method: str, verbose: bool) -> dict:
@@ -301,7 +331,9 @@ def _run_single_method(
     if graph is not None and not sparse.issparse(graph):
         graph = sparse.csr_matrix(graph)
 
-    return embedding, graph
+    # What the fitted model says it used, for the embedding's parameter record.
+    fitted = {"effective": effective_params(model), "library": library_of(model)}
+    return embedding, graph, fitted
 
 
 def _write_embedding_tsv(embedding, sequence_ids, columns, out_file: Path) -> Path:
@@ -333,8 +365,14 @@ def _run_one_method_and_save(
     script_name,
     record_benchmark: bool = True,
     verbose: bool = False,
+    requested_scale: str | None = None,
 ) -> tuple[Path, Path | None]:
-    """Fit one method, write its TSV (and graph if any). Used in-process and in the child."""
+    """Fit one method, write its TSV (and graph if any). Used in-process and in the child.
+
+    Also writes the embedding's parameter record beside the TSV.
+    requested_scale is the scale the user asked for (for example "auto");
+    resolved_scale is the preset that was used.
+    """
     import scipy.sparse as sparse
     import time
 
@@ -367,11 +405,19 @@ def _run_one_method_and_save(
         )
 
     m = 14
-    params = DR_HYPERPARAMS.get(method, {}).get(resolved_scale, {})
+    n_seq, n_feat = X.shape[0], X.shape[1]
+    set_params = default_set_params(method, resolved_scale, n_feat)
+    if requested_scale and requested_scale != resolved_scale:
+        preset = f"preset {resolved_scale} (scale {requested_scale}, {n_seq:,} sequences)"
+    else:
+        preset = f"preset {resolved_scale}"
     info(f"{method:<{m}}  running")
-    if params:
-        params_str = "  ".join(f"{k}={v}" for k, v in params.items())
-        info(f"{'':>{m}}  {params_str}")
+    info(f"{'':>{m}}  {preset}")
+    if set_params:
+        info(f"{'':>{m}}  {_params_line(set_params)}")
+    else:
+        info(f"{'':>{m}}  no hyperparameters set; library defaults")
+    args_text = _default_args_text(method, resolved_scale, n_feat)
     t0 = time.perf_counter()
 
     def _fit():
@@ -392,16 +438,35 @@ def _run_one_method_and_save(
             label=f"dr_{normalisation}_{method}",
             log_dir=log_dir,
             script_name=script_name,
+            input_args=args_text,
         ):
-            embedding, graph = _fit()
+            embedding, graph, fitted = _fit()
     else:
-        embedding, graph = _fit()
+        embedding, graph, fitted = _fit()
 
     elapsed = time.perf_counter() - t0
 
     columns = [f"{method}_{i+1}" for i in range(dims)]
     out_file = method_dir / f"{input_name}_{normalisation}_{method}_{dims}D.tsv"
     _write_embedding_tsv(embedding, sequence_ids, columns, out_file)
+    record_file = write_params_record(
+        out_file,
+        method=method,
+        normalisation=normalisation,
+        dims=dims,
+        kind="default",
+        set_params=set_params,
+        effective=fitted["effective"],
+        library=fitted["library"],
+        requested_scale=requested_scale or resolved_scale,
+        resolved_scale=resolved_scale,
+        n_sequences=n_seq,
+        n_features=n_feat,
+        seed=seed,
+    )
+    if fitted["effective"]:
+        info(f"{'':>{m}}  all settings  {_params_line(fitted['effective'])}")
+    info(f"{'':>{m}}  parameters  →  {record_file.name}")
 
     graph_file = None
     graph_note = ""
@@ -461,6 +526,7 @@ def _fit_one_method_worker(payload: dict) -> dict:
         script_name=payload["script_name"],
         record_benchmark=payload.get("record_benchmark", True),
         verbose=payload.get("verbose", False),
+        requested_scale=payload.get("requested_scale"),
     )
     return {"tsv": str(tsv), "graph": str(graph) if graph is not None else None}
 
@@ -565,6 +631,7 @@ def run_dr_methods(
         "dims": dims,
         "seed": seed,
         "resolved_scale": resolved_scale,
+        "requested_scale": scale,
         "n_jobs": n_jobs,
         "output_dir": str(output_dir),
         "normalisation": normalisation,
@@ -595,6 +662,7 @@ def run_dr_methods(
                     label=f"dr_{normalisation}_{method}",
                     log_dir=log_dir,
                     script_name=script_name,
+                    input_args=_default_args_text(method, resolved_scale, n_feat),
                 ):
                     with ProcessPoolExecutor(max_workers=1) as executor:
                         result = executor.submit(_fit_one_method_worker, payload).result()
@@ -622,6 +690,7 @@ def run_dr_methods(
                     log_dir=log_dir,
                     script_name=script_name,
                     verbose=verbose,
+                    requested_scale=scale,
                 )
                 embedding_paths.append(tsv)
                 if graph_file is not None:
@@ -737,9 +806,34 @@ def _run_parameter_screen(
             coords = df[coord_cols[:2]].copy()
             density_combos.append((axis1_value, axis2_value, coords))
 
+    # The model of the combination being fitted, so its record can be written
+    # with what the model reports and not only the two screened values.
+    current = {"model": None}
+
     def save_and_track(embedding, param_str, axis1_value, axis2_value):
         df = save_embedding(embedding, param_str)
         track_density(axis1_value, axis2_value, df)
+        model = current["model"]
+        effective = effective_params(model)
+        screened = {axis1_name: axis1_value}
+        if axis2_name is not None and axis2_name in effective:
+            screened[axis2_name] = effective[axis2_name]
+        write_params_record(
+            output_paths[-1],
+            method=method,
+            normalisation=normalisation,
+            dims=dims,
+            kind="screen",
+            set_params=screened,
+            effective=effective,
+            library=library_of(model),
+            requested_scale=None,
+            resolved_scale=scale,
+            n_sequences=X.shape[0],
+            n_features=X.shape[1],
+            seed=seed,
+            screened=screened,
+        )
         manifest_rows.append({
             "filename": output_paths[-1].name,
             "axis1_name": axis1_name,
@@ -749,10 +843,12 @@ def _run_parameter_screen(
         })
 
     def timed_fit(param_str, model):
+        current["model"] = model
         with _dr_timer(
             label=f"dr_screen_{normalisation}_{method}_{param_str}",
             log_dir=log_dir,
             script_name=script_name,
+            input_args=screened_axes_label(method, effective_params(model)).replace(" · ", "  "),
         ):
             return model.fit_transform(X)
 
