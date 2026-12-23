@@ -19,6 +19,16 @@ NA_COLOR = "#BEBEBE"
 
 DEFAULT_CATEGORICAL_PALETTE = "glasbey"
 
+# rDNA highlight plots, assigned to groups from the largest down. Neighbours
+# stay distinguishable with colour-vision deficiency, so keep the order.
+HIGHLIGHT_PALETTE = (
+    "#257de0", "#f47230", "#00b894", "#f2a600",
+    "#ee7fac", "#008a17", "#6a4ce2", "#ec4647",
+)
+HIGHLIGHT_BACKGROUND = "#dedede"  # reads without rDNA
+HIGHLIGHT_OTHER = "#8a8a8a"       # groups past the end of the palette
+HIGHLIGHT_UNRANKED = "#4d4d4d"    # rDNA reads with no label at the plotted rank
+
 # colorcet glasbey indices — verified against the shipped 256-colour list.
 GLASBEY_LIGHT_GREEN = "#97ff00"
 GLASBEY_ORANGE = "#ffa52f"

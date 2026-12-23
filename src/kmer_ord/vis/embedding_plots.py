@@ -21,6 +21,12 @@ from kmer_ord.vis.categorical_palettes import (
     NA_LABEL,
     categorical_hex_colors,
 )
+from kmer_ord.vis.highlight_plots import (
+    highlight_groups,
+    rdna_columns,
+    render_background,
+    save_highlight_plot,
+)
 
 # Internal identifier columns (one unique value per sequence) that must never
 # be treated as plottable features — colouring an embedding by them is
@@ -165,6 +171,17 @@ def plot_embeddings_from_db(db_path: Path, output_root: Path, mode: str = "all")
         if not vals.empty:
             continuous_ranges[col] = (float(vals.min()), float(vals.max()))
 
+    # Readable rDNA plots, written beside the datashader ones. Groups come from
+    # the features table once, so colours agree between methods.
+    highlights = {}
+    if mode in ("categorical", "all"):
+        for col in rdna_columns(categorical_cols):
+            groups = highlight_groups(features_df, col)
+            if groups is None:
+                info(f"No labels in {col}: highlight plot not written")
+            else:
+                highlights[col] = groups
+
     for method in methods:
         emb_df = _extract_method_coordinates(conn, method)
         if emb_df.empty:
@@ -188,6 +205,12 @@ def plot_embeddings_from_db(db_path: Path, output_root: Path, mode: str = "all")
                     per_method_feature[method]["categorical"][col] = (img, color_key)
                     legend_img = _add_categorical_legend(img, color_key)
                     legend_img.save(str(method_dir / f"{method}_by_{col}.png"))
+
+        if highlights:
+            background = render_background(merged, xcol, ycol)
+            for col, groups in highlights.items():
+                save_highlight_plot(merged, method, col, groups, background,
+                                    method_dir / f"{method}_by_{col}_highlight.png")
 
         # Loop over continuous features
         if mode in ("continuous", "all"):

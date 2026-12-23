@@ -131,6 +131,8 @@ kmer-ord visualise --db out/kmerord.sqlite                      # plots/ beside 
 kmer-ord visualise --db /data/kmerord.sqlite --output plots_run # database read in place
 ```
 
+Each rDNA column also gets a readable version beside the standard plot, `<method>_by_rdna_<rank>_highlight.png`. Reads without rDNA are faint single pixels and rDNA reads are larger coloured points, with read counts in the legend. The eight largest groups have their own colour, the same in every method; smaller ones share a grey "other", and rDNA reads without a label at that rank are listed as "no family", "no genus" and so on. The standard plot still lists every group.
+
 `--output` writes `plots/`, the log and the benchmarks to another folder, so a workflow does not have to copy a large database next to its outputs. `--screen-root` names the folder that holds `dr/<normalisation>/<method>/parameter_screen` when it is not the database folder.
 
 Large-matrix recipe — PCA-pre with IncrementalPCA before DR:
