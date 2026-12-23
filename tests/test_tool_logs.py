@@ -87,6 +87,7 @@ _FEATURE_COLUMNS = [
     "rdna_order",
     "rdna_family",
     "rdna_genus",
+    "rdna_origin",
     "rdna_taxonomy_source",
 ]
 
