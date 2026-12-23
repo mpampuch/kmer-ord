@@ -29,9 +29,16 @@ from matplotlib.path import Path
 
 from kmer_ord.vis.categorical_palettes import (
     DEFAULT_CATEGORICAL_PALETTE,
+    HIGHLIGHT_DARK,
     categorical_hex_colors,
 )
 from kmer_ord.vis.embedding_plots import NA_COLOR, NA_LABEL
+from kmer_ord.vis.highlight_plots import (
+    POINT_ALPHA,
+    RDNA_PREFIX,
+    highlight_groups,
+    rdna_columns,
+)
 from kmer_ord.dr.params_record import all_params, full_params_text, screened_axes_label
 from kmer_ord.io.embedding_params import resolve_embedding_params
 from kmer_ord.io.screen_embeddings import (
@@ -1031,6 +1038,81 @@ def create_datashader_image(df, x_col, y_col,
     return img.to_pil()
 
 
+RDNA_STANDARD = "standard"
+RDNA_HIGHLIGHT = "highlight"
+DEFAULT_RDNA_POINT_PX = 8
+
+
+def rdna_highlight(db_path, feature):
+    """Groups for the highlight style, or None if the feature is not a labelled rDNA column.
+
+    Uses every read in the database, so filters do not change a group's colour.
+    """
+    if not feature or not feature.startswith(RDNA_PREFIX):
+        return None
+    columns = rdna_columns(get_features_columns(db_path))
+    if feature not in columns:
+        return None
+    df = load_coordinates_from_db(db_path, [], columns)
+    return highlight_groups(df.rename(columns={"header": "sequence_id"}), feature, HIGHLIGHT_DARK)
+
+
+def create_highlight_image(df, x_col, y_col, groups, point_px=DEFAULT_RDNA_POINT_PX,
+                           plot_width=1500, plot_height=1500):
+    """Faint small dots for every read and larger coloured ones for the rDNA reads.
+
+    Covers the same area as create_datashader_image, so lasso selection fits both.
+    """
+    points = pd.DataFrame({
+        "x": df[x_col].to_numpy(dtype="float32"),
+        "y": df[y_col].to_numpy(dtype="float32"),
+    })
+    # Fixed to all displayed reads: a layer must not be scaled to its own group.
+    canvas = ds.Canvas(
+        plot_width=plot_width, plot_height=plot_height,
+        x_range=(points["x"].min(), points["x"].max()),
+        y_range=(points["y"].min(), points["y"].max()),
+    )
+
+    def layer(rows, color, px, alpha):
+        agg = canvas.points(rows, "x", "y", agg=ds.any())
+        return tf.spread(tf.shade(agg, cmap=[color], alpha=alpha), px=px)
+
+    # One pixel of spread: a single pixel vanishes when the panel is scaled down.
+    layers = [layer(points, HIGHLIGHT_DARK.background, 1, 255)]
+    position = df["header"].map(groups.key)
+    for index in groups.draw_order:
+        rows = points[(position == index).to_numpy()]
+        if len(rows):
+            layers.append(layer(rows, groups.groups[index].color, max(int(point_px or 1), 1),
+                                round(255 * POINT_ALPHA)))
+    return tf.stack(*layers, how="over").to_pil()
+
+
+def _highlight_legend(df, groups):
+    """Groups among the displayed reads, with their read counts."""
+    counts = df["header"].map(groups.key).value_counts()
+    items = [
+        html.Div(
+            [
+                html.Span(style={
+                    "display": "inline-block", "width": "11px", "height": "11px",
+                    "marginRight": "5px", "backgroundColor": group.color,
+                    "borderRadius": "50%", "verticalAlign": "middle",
+                }),
+                html.Span(f"{group.label} ({counts[index]:,})", style={"verticalAlign": "middle"}),
+            ],
+            title=group.label,
+            style={"display": "inline-block", "marginRight": "12px", "marginBottom": "3px"},
+        )
+        for index, group in enumerate(groups.groups) if index in counts.index
+    ]
+    return html.Div(
+        items or "No rDNA reads among the displayed reads",
+        style={"color": "white", "textAlign": "center", "fontSize": "0.75rem"},
+    )
+
+
 # eq_hist ranks bins inside one panel, so the bar is relative density, not a count.
 DENSITY_LEGEND_CAPTION = (
     "Color map: point density (Datashader 'fire' colormap, eq_hist). "
@@ -1854,6 +1936,30 @@ def build_dynamic_sidebar(feature_info):
             style={**input_style, "width": "100%"},
         ),
 
+        dbc.Label("rDNA Style", className="small mt-3"),
+        dcc.RadioItems(
+            id="rdna-style-toggle",
+            options=[
+                {"label": "Standard", "value": RDNA_STANDARD},
+                {"label": "Highlight rDNA reads", "value": RDNA_HIGHLIGHT},
+            ],
+            value=RDNA_STANDARD,
+            labelStyle={"display": "block", "marginBottom": "4px"},
+            inputStyle={"marginRight": "6px"},
+            style={"fontSize": "0.8rem"},
+        ),
+        html.Div([
+            dbc.Label("rDNA Point Size", className="small mt-2"),
+            dcc.Input(
+                id="rdna-point-size-input",
+                type="number",
+                min=1,
+                step=1,
+                value=DEFAULT_RDNA_POINT_PX,
+                style={**input_style, "width": "100%"},
+            ),
+        ], id="rdna-point-size-wrapper", style={"display": "none"}),
+
         dbc.Button(
             "Update Plots",
             id="update-plots-button",
@@ -2344,6 +2450,8 @@ def populate_categorical_options(matching_id):
     State('px-spread-input', 'value'),
     State({'type': 'screen-version', 'method': ALL}, 'value'),
     State({'type': 'screen-version', 'method': ALL}, 'id'),
+    State('rdna-style-toggle', 'value'),
+    State('rdna-point-size-input', 'value'),
     prevent_initial_call=True
 )
 @_logged_action("bin_plot_update", "Plot update")
@@ -2357,6 +2465,7 @@ def update_multiple_coord_plots(
     all_cat_vals, all_cat_ids,
     px_spread,
     version_values=None, version_ids=None,
+    rdna_style=RDNA_STANDARD, rdna_point_px=None,
 ):
     if not selected_coords:
         return [], "", None
@@ -2427,6 +2536,13 @@ def update_multiple_coord_plots(
         feature_cols=feature_cols_to_load,
         filter_values=fv
     )
+    # Only labelled rDNA columns have an entry; everything else is drawn as usual.
+    highlights = {}
+    if rdna_style == RDNA_HIGHLIGHT and len(df):
+        for feature in feature_cols_to_load or []:
+            groups = rdna_highlight(GLOBAL_DB_PATH, feature)
+            if groups is not None:
+                highlights[feature] = groups
     _note_action(
         mode=plot_mode,
         embeddings="+".join(coordinate_system_label(cs) for cs in coord_systems_to_load),
@@ -2435,6 +2551,7 @@ def update_multiple_coord_plots(
             for feature in (feature_cols_to_load or [])
         ) or "none",
         filters=_format_bin_filters(fv) or "none",
+        rdna_style=RDNA_HIGHLIGHT if highlights else None,
         overlay=len(overlay_headers) if overlay_headers else None,
         panels=len(panel_specs),
         rows=len(df),
@@ -2482,11 +2599,17 @@ def update_multiple_coord_plots(
             else:
                 panel_palette = continuous_palette
 
-            base_img = create_datashader_image(
-                df, xcol, ycol, panel_feature, panel_palette,
-                px_spread=px_spread,
-                cluster_cols=CLUSTER_COLS,
-            )
+            if panel_feature in highlights:
+                base_img = create_highlight_image(
+                    df, xcol, ycol, highlights[panel_feature],
+                    point_px=rdna_point_px or DEFAULT_RDNA_POINT_PX,
+                )
+            else:
+                base_img = create_datashader_image(
+                    df, xcol, ycol, panel_feature, panel_palette,
+                    px_spread=px_spread,
+                    cluster_cols=CLUSTER_COLS,
+                )
             fig.add_layout_image({
                 "source": base_img,
                 "xref": "x", "yref": "y",
@@ -2564,12 +2687,16 @@ def update_multiple_coord_plots(
             legends_once = len(selected_coords) > 1 and len(selected_features or []) <= 3
             if plot_mode == "feature-comparison" and (not legends_once or r == rows - 1):
                 # assumes create_panel_legend always returns (component, type)
-                panel_legend, panel_legend_type = create_panel_legend(
-                    df=df,
-                    feature_name=panel_feature,
-                    continuous_palette=continuous_palette,
-                    categorical_palette=categorical_palette
-                )
+                if panel_feature in highlights:
+                    panel_legend = _highlight_legend(df, highlights[panel_feature])
+                    panel_legend_type = "categorical"
+                else:
+                    panel_legend, panel_legend_type = create_panel_legend(
+                        df=df,
+                        feature_name=panel_feature,
+                        continuous_palette=continuous_palette,
+                        categorical_palette=categorical_palette
+                    )
             else:
                 panel_legend, panel_legend_type = None, None
 
@@ -2630,7 +2757,13 @@ def update_multiple_coord_plots(
     # Shared legend only for DR comparison mode
     legend_component = ""
     if plot_mode == "dr-comparison":
-        if (
+        if selected_feature in highlights:
+            legend_component = html.Div([
+                html.Div(f"Legend: {selected_feature}",
+                         style={"color": "white", "marginBottom": "4px", "textAlign": "center"}),
+                _highlight_legend(df, highlights[selected_feature]),
+            ])
+        elif (
             selected_feature
             and selected_feature != DENSITY_FEATURE
             and selected_feature in df.columns
@@ -2770,6 +2903,13 @@ def toggle_plot_mode_ui(plot_mode):
     if plot_mode == "feature-comparison":
         return {"display": "none"}, {"display": "block"}, False   # single DR in feature mode
     return {"display": "block"}, {"display": "none"}, True        # multi DR in DR mode
+
+@app.callback(
+    Output("rdna-point-size-wrapper", "style"),
+    Input("rdna-style-toggle", "value"),
+)
+def toggle_rdna_point_size(style):
+    return {"display": "block" if style == RDNA_HIGHLIGHT else "none"}
 
 @app.callback(
     Output({"type": "screen-version-wrapper", "method": ALL}, "style"),

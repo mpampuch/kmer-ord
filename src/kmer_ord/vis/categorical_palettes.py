@@ -9,6 +9,7 @@ trade places so early categories get orange instead of light green.
 from __future__ import annotations
 
 import colorsys
+from typing import NamedTuple
 
 import bokeh.palettes
 from colorcet import glasbey
@@ -28,6 +29,23 @@ HIGHLIGHT_PALETTE = (
 HIGHLIGHT_BACKGROUND = "#dedede"  # reads without rDNA
 HIGHLIGHT_OTHER = "#8a8a8a"       # groups past the end of the palette
 HIGHLIGHT_UNRANKED = "#4d4d4d"    # rDNA reads with no label at the plotted rank
+
+
+class HighlightTheme(NamedTuple):
+    palette: tuple[str, ...]
+    background: str
+    other: str
+    unranked: str
+
+
+HIGHLIGHT_LIGHT = HighlightTheme(
+    HIGHLIGHT_PALETTE, HIGHLIGHT_BACKGROUND, HIGHLIGHT_OTHER, HIGHLIGHT_UNRANKED)
+# The same hues in the same order, stepped for the binner's dark canvas.
+HIGHLIGHT_DARK = HighlightTheme(
+    ("#338ced", "#e76624", "#00a888", "#d28e05",
+     "#e24d8b", "#0aac23", "#9887ef", "#eb6263"),
+    background="#4a4a4a", other="#9a9a9a", unranked="#e0e0e0",
+)
 
 # colorcet glasbey indices — verified against the shipped 256-colour list.
 GLASBEY_LIGHT_GREEN = "#97ff00"

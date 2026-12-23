@@ -22,9 +22,8 @@ from matplotlib.lines import Line2D
 
 from kmer_ord.vis.categorical_palettes import (
     HIGHLIGHT_BACKGROUND,
-    HIGHLIGHT_OTHER,
-    HIGHLIGHT_PALETTE,
-    HIGHLIGHT_UNRANKED,
+    HIGHLIGHT_LIGHT,
+    HighlightTheme,
 )
 
 RDNA_PREFIX = "rdna_"
@@ -51,14 +50,25 @@ class HighlightGroup:
 
 @dataclass(frozen=True)
 class HighlightGroups:
-    """groups are in legend order. key holds each read's position in groups,
-    or NA for a read without rDNA, and is indexed by sequence_id."""
+    """groups are in legend order. key holds the position in groups of every
+    rDNA read, indexed by sequence_id; other reads are absent. n_named groups
+    come first, followed by the grey ones."""
     groups: tuple[HighlightGroup, ...]
     key: pd.Series
+    n_named: int
+
+    @property
+    def draw_order(self) -> list[int]:
+        """Greys underneath, then the largest group first so rare ones stay visible."""
+        return [*range(len(self.groups) - 1, self.n_named - 1, -1), *range(self.n_named)]
 
 
 def rdna_columns(columns) -> list[str]:
     return [column for column in columns if column.startswith(RDNA_PREFIX)]
+
+
+def rank_name(column: str) -> str:
+    return column.removeprefix(RDNA_PREFIX).replace("_", " ")
 
 
 def display_name(raw: str) -> str:
@@ -67,11 +77,13 @@ def display_name(raw: str) -> str:
 
 
 def _labels(series: pd.Series) -> pd.Series:
-    text = series.astype(object).where(series.notna(), None)
-    return text.map(lambda value: str(value) if value is not None and str(value).strip() else None)
+    """The non-blank labels only. Few reads have one, so this stays cheap."""
+    text = series.dropna().astype(str)
+    return text[text.str.strip() != ""]
 
 
-def highlight_groups(features_df: pd.DataFrame, column: str) -> HighlightGroups | None:
+def highlight_groups(features_df: pd.DataFrame, column: str,
+                     theme: HighlightTheme = HIGHLIGHT_LIGHT) -> HighlightGroups | None:
     """Groups, counts and colours for one rDNA column, or None if it has no labels.
 
     Computed from the features table, so every embedding method gets the same
@@ -87,27 +99,26 @@ def highlight_groups(features_df: pd.DataFrame, column: str) -> HighlightGroups 
     clashes = pd.Series(list(shown.values())).value_counts()
     shown = {name: text if clashes[text] == 1 else name for name, text in shown.items()}
 
-    top, rest = ordered[:len(HIGHLIGHT_PALETTE)], ordered[len(HIGHLIGHT_PALETTE):]
+    top, rest = ordered[:len(theme.palette)], ordered[len(theme.palette):]
     groups = [HighlightGroup(shown[name], int(counts[name]), color)
-              for name, color in zip(top, HIGHLIGHT_PALETTE)]
+              for name, color in zip(top, theme.palette)]
     position = {name: index for index, name in enumerate(top)}
     if rest:
         position.update({name: len(groups) for name in rest})
         label = shown[rest[0]] if len(rest) == 1 else f"other ({len(rest)} groups)"
-        groups.append(HighlightGroup(label, int(counts[rest].sum()), HIGHLIGHT_OTHER))
-    key = labels.map(position).astype("Int64")
+        groups.append(HighlightGroup(label, int(counts[rest].sum()), theme.other))
+    key = labels.map(position).astype(int)
 
-    has_rdna = pd.Series(False, index=features_df.index)
+    has_rdna = pd.Index([])
     for other in rdna_columns(features_df.columns):
-        has_rdna |= _labels(features_df[other]).notna()
-    unranked = has_rdna & labels.isna()
-    if unranked.any():
-        key[unranked] = len(groups)
-        rank = column.removeprefix(RDNA_PREFIX).replace("_", " ")
-        groups.append(HighlightGroup(f"no {rank}", int(unranked.sum()), HIGHLIGHT_UNRANKED))
+        has_rdna = has_rdna.union(_labels(features_df[other]).index)
+    unranked = has_rdna.difference(labels.index)
+    if len(unranked):
+        key = pd.concat([key, pd.Series(len(groups), index=unranked)])
+        groups.append(HighlightGroup(f"no {rank_name(column)}", len(unranked), theme.unranked))
 
-    key.index = features_df["sequence_id"]
-    return HighlightGroups(tuple(groups), key)
+    key.index = features_df.loc[key.index, "sequence_id"]
+    return HighlightGroups(tuple(groups), key, n_named=len(top))
 
 
 @dataclass(frozen=True)
@@ -147,14 +158,10 @@ def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: High
 
         axes.imshow(background.image, origin="lower", interpolation="nearest", aspect="auto",
                     extent=(*background.x_range, *background.y_range), zorder=0)
-        position = df["sequence_id"].map(groups.key)
-        # Legend order is largest first, so the rarest named group is drawn last.
-        # The greys carry the least information and go underneath.
-        greys = [i for i, group in enumerate(groups.groups)
-                 if group.color in (HIGHLIGHT_OTHER, HIGHLIGHT_UNRANKED)]
-        named = [i for i in range(len(groups.groups)) if i not in greys]
-        for index in (*reversed(greys), *named):
-            reads = df[(position == index).fillna(False).to_numpy(dtype=bool)]
+        rdna = df[df["sequence_id"].isin(groups.key.index)]
+        position = rdna["sequence_id"].map(groups.key)
+        for index in groups.draw_order:
+            reads = rdna[position == index]
             axes.scatter(reads[f"{method}_1"], reads[f"{method}_2"], s=POINT_AREA, linewidths=0,
                          alpha=POINT_ALPHA, color=groups.groups[index].color)
         axes.set_xlim(background.x_range)
@@ -164,8 +171,7 @@ def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: High
         name = _METHOD_NAMES.get(method, method)
         axes.set_xlabel(f"{name} 1")
         axes.set_ylabel(f"{name} 2")
-        rank = column.removeprefix(RDNA_PREFIX).replace("_", " ")
-        axes.set_title(f"rDNA reads by {rank}", loc="left", fontweight="bold", fontsize=12)
+        axes.set_title(f"rDNA reads by {rank_name(column)}", loc="left", fontweight="bold", fontsize=12)
 
         handles = [Line2D([], [], marker="o", linestyle="", color=group.color, markersize=6,
                           label=f"{group.label} ({group.count:,})") for group in groups.groups]

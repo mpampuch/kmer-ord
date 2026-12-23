@@ -102,6 +102,8 @@ The session log `<output>/kmer-ord.log` records each plot update, inspect, bin c
 
 A bin can be renamed before export: edit its name in the bin list and press Enter.
 
+To make rDNA reads easier to see, set "rDNA Style" to "Highlight rDNA reads", colour by an `rdna_*` column and press Update Plots. Other reads become faint small dots and rDNA reads are drawn larger, with counts of the displayed reads in the legend; "rDNA Point Size" sets how large. Filters do not change a group's colour. Other columns, and the default "Standard" style, are drawn as before.
+
 #### Screened embedding versions
 
 When the project was run with `--screen_params`, each embedding selected under "Coordinate Systems" gets a "hyperparameters" picker listing `default` and every screened combination (for example `n_neighbors=10 · FP_ratio=0.1`). Each chosen version is drawn as its own panel, and a bin can be drawn on any of them. The bin list and the log record which version a bin was drawn on.

@@ -72,7 +72,7 @@ def test_rdna_reads_without_a_label_at_this_rank_are_their_own_group():
 
     assert _legend(groups) == [("A", 1), ("no family", 2)]
     assert groups.groups[-1].color == HIGHLIGHT_UNRANKED
-    assert groups.key.isna().tolist() == [False, False, False, True]
+    assert groups.key.to_dict() == {"r0": 0, "r1": 1, "r2": 1}  # r3 has no rDNA
 
 
 def test_empty_strings_count_as_missing():
