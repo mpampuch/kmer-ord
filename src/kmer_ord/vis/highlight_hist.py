@@ -1,0 +1,169 @@
+"""Sum-length marginal histograms for the rDNA highlight plots.
+
+The highlight plots show where the labelled reads sit; they do not show how
+much sequence a cluster holds. BlobToolKit answers that on its blob plots with
+a histogram along each axis, stacked by category, whose bars are the summed
+span of the sequences in the bin rather than their number. The same idea here:
+the span of a read is its `Length`, so a bar is a number of bases.
+
+Two variants. `all` stacks every read, the unlabelled ones in the background
+grey, so the labelled groups are seen in proportion to the whole sample.
+`rdna` stacks only the rDNA reads, so the small labelled fraction fills the
+axis. Which reads are in the plot is the only difference; the binning,
+colours and order are shared.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from kmer_ord.vis.categorical_palettes import HIGHLIGHT_BACKGROUND
+from kmer_ord.vis.highlight_plots import HighlightGroups
+
+LENGTH_COLUMN = "Length"
+VARIANTS = ("all", "rdna")
+
+# The background column is appended after the groups, so a group's index is
+# the same with and without it; the drawing order puts it underneath.
+BACKGROUND_ROW = -1
+
+AXIS_LABEL = "sum read length (bases, log)"
+
+
+def check_variant(histograms: str | None) -> None:
+    if histograms is not None and histograms not in VARIANTS:
+        raise ValueError(
+            f"histograms must be None or one of {VARIANTS}, not {histograms!r}")
+
+
+def require_length(frame: pd.DataFrame) -> None:
+    if LENGTH_COLUMN not in frame.columns:
+        raise KeyError(
+            f"{LENGTH_COLUMN!r} is needed for a sum-length histogram; "
+            f"the frame has {list(frame.columns)[:8]}...")
+
+
+def sum_length_bins(frame: pd.DataFrame, axis_col: str, groups: HighlightGroups,
+                    n_bins: int, value_range: tuple[float, float],
+                    include_background: bool) -> np.ndarray:
+    """Summed `Length` per bin and group, shaped (n_bins, n_columns).
+
+    Columns are the highlight groups in legend order; with
+    include_background a final column holds every read that carries no rDNA
+    label at all. value_range is the range the scatter is drawn over, so a bar
+    sits above the points it counts. Reads outside it are dropped, and the
+    last bin includes its right edge, as `numpy.histogram` does.
+    """
+    require_length(frame)
+    n_groups = len(groups.groups)
+    columns = n_groups + (1 if include_background else 0)
+    bins = np.zeros((n_bins, columns), dtype=float)
+
+    position = frame["sequence_id"].map(groups.key)
+    is_rdna = position.notna()
+    usable = frame[axis_col].notna() & frame[LENGTH_COLUMN].notna()
+
+    def fill(column: int, rows: pd.Series) -> None:
+        if not rows.any():
+            return
+        counts, _ = np.histogram(frame.loc[rows, axis_col].to_numpy(dtype=float),
+                                 bins=n_bins, range=value_range,
+                                 weights=frame.loc[rows, LENGTH_COLUMN].to_numpy(dtype=float))
+        bins[:, column] = counts
+
+    for index in range(n_groups):
+        fill(index, usable & is_rdna & (position == index))
+    if include_background:
+        fill(n_groups, usable & ~is_rdna)
+    return bins
+
+
+def _colors(groups: HighlightGroups, columns: int) -> list[str]:
+    colors = [group.color for group in groups.groups]
+    if columns > len(colors):
+        colors.append(HIGHLIGHT_BACKGROUND)
+    return colors
+
+
+def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
+                         orientation: str, log: bool, bare: bool = False) -> None:
+    """Stacked bars of summed length along one axis of a highlight plot.
+
+    orientation is "horizontal" for the strip above the plot (bars rise) and
+    "vertical" for the strip beside it (bars run right). With log the value
+    axis is logarithmic, floored just under the smallest non-zero bar. bare
+    drops the ticks, labels and spines, for a parameter-screen panel.
+
+    The unlabelled reads are drawn as a silhouette behind the groups rather
+    than as the base of one stack. They outweigh the labelled reads by three
+    orders of magnitude here, and on a log axis a small stack sitting on a
+    large one is an invisible sliver; drawn behind, the grey still gives the
+    scale of the sample and the coloured groups stay legible. The coloured
+    groups are stacked among themselves, so their bar is their joint total.
+    """
+    n_bins, columns = bins.shape
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    centres = (edges[:-1] + edges[1:]) / 2
+    width = edges[1] - edges[0]
+    colors = _colors(groups, columns)
+
+    positive = bins[bins > 0]
+    floor = float(positive.min()) * 0.5 if positive.size else 1.0
+
+    def draw(values: np.ndarray, base: np.ndarray, color: str) -> np.ndarray:
+        if not values.any():
+            return base
+        if orientation == "horizontal":
+            axes.bar(centres, values, width=width, bottom=base,
+                     color=color, linewidth=0, align="center")
+        else:
+            axes.barh(centres, values, height=width, left=base,
+                      color=color, linewidth=0, align="center")
+        return base + values
+
+    # A log axis cannot start at zero, so every stack starts at the floor.
+    start = np.full(n_bins, floor, dtype=float)
+    highest = start
+    if columns > len(groups.groups):
+        highest = draw(bins[:, BACKGROUND_ROW], start, colors[BACKGROUND_ROW])
+    base = start
+    for index in groups.draw_order:
+        base = draw(bins[:, index], base, colors[index])
+    base = np.maximum(base, highest)
+
+    span = (floor, max(float(base.max()), floor * 10))
+    if orientation == "horizontal":
+        axes.set_xlim(0.0, 1.0)
+        if log:
+            axes.set_yscale("log")
+        axes.set_ylim(*span)
+    else:
+        axes.set_ylim(0.0, 1.0)
+        if log:
+            axes.set_xscale("log")
+        axes.set_xlim(*span)
+
+    if bare:
+        axes.set_xticks([])
+        axes.set_yticks([])
+        for spine in axes.spines.values():
+            spine.set_visible(False)
+    else:
+        from matplotlib.ticker import LogLocator, NullFormatter
+
+        for side in ("top", "right"):
+            axes.spines[side].set_visible(False)
+        value_axis = axes.yaxis if orientation == "horizontal" else axes.xaxis
+        if log:
+            # Three decade labels at most: the strip is narrow and the numbers
+            # run into the plot's own axis labels when there are more.
+            value_axis.set_major_locator(LogLocator(base=10, numticks=3))
+            value_axis.set_minor_formatter(NullFormatter())
+        # Only the decade ticks: an axis label here would sit in the figure's
+        # margin, where it is clipped. The title carries the unit instead.
+        if orientation == "horizontal":
+            axes.set_xticks([])
+            axes.tick_params(axis="y", labelsize=7)
+        else:
+            axes.set_yticks([])
+            axes.tick_params(axis="x", labelsize=7, labelrotation=90)

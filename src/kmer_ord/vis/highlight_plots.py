@@ -37,6 +37,13 @@ POINT_AREA = 9          # points squared: about 7 px across at DPI
 POINT_ALPHA = 0.8
 RANGE_PAD_PX = 12       # keeps a coloured point on the edge inside the axes
 
+# Sum-length marginal histograms, when asked for: a strip above the plot and
+# one to its right, each HIST_PX deep with HIST_GAP of white between it and
+# the plot. HIST_BINS is the bar count along the full axis.
+HIST_PX = 140
+HIST_GAP = 8
+HIST_BINS = 120
+
 _METHOD_NAMES = {"pacmap": "PaCMAP", "localmap": "LocalMAP", "umap": "UMAP",
                  "tsne": "t-SNE", "trimap": "TriMap", "pca": "PCA"}
 
@@ -142,16 +149,34 @@ def render_background(df: pd.DataFrame, xcol: str, ycol: str) -> Background:
 
 
 def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: HighlightGroups,
-                        background: Background, out_path: Path) -> None:
+                        background: Background, out_path: Path,
+                        histograms: str | None = None) -> None:
     """Draw the rDNA reads over the background and write a PNG.
 
     A Figure without pyplot, so nothing here changes the style of other plots.
+
+    histograms adds a sum-length marginal histogram on each axis: "all" stacks
+    every read with the unlabelled ones in the background grey, "rdna" only
+    the labelled reads. None, the default, writes exactly the plot that this
+    function has always written.
     """
+    from kmer_ord.vis.highlight_hist import (
+        check_variant,
+        draw_sum_length_hist,
+        require_length,
+        sum_length_bins,
+    )
+
+    check_variant(histograms)
+    if histograms is not None:
+        require_length(df)
+    strip = HIST_PX + HIST_GAP if histograms else 0
+
     style = {"font.family": "sans-serif", "font.size": 11, "text.color": "#191919",
              "axes.edgecolor": "#bbbbbb", "axes.labelcolor": "#666666", "axes.linewidth": 0.8,
              "axes.spines.top": False, "axes.spines.right": False, "axes.grid": False}
     with rc_context(style):
-        height = MARGIN_BOTTOM + PLOT_H + MARGIN_TOP
+        height = MARGIN_BOTTOM + PLOT_H + strip + MARGIN_TOP
         figure = Figure(figsize=(1, 1), dpi=DPI, facecolor="white")
         canvas = FigureCanvasAgg(figure)
         axes = figure.add_axes((0, 0, 1, 1))
@@ -171,20 +196,49 @@ def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: High
         name = _METHOD_NAMES.get(method, method)
         axes.set_xlabel(f"{name} 1")
         axes.set_ylabel(f"{name} 2")
-        axes.set_title(f"rDNA reads by {rank_name(column)}", loc="left", fontweight="bold", fontsize=12)
+        title = f"rDNA reads by {rank_name(column)}"
+        if histograms:
+            reads = "all reads" if histograms == "all" else "rDNA reads only"
+            title += (f" — marginal histograms: sum read length "
+                      f"(bases, log scale, {reads})")
+
+        top_axes = right_axes = None
+        if histograms:
+            include_background = histograms == "all"
+            top_axes = figure.add_axes((0, 0, 1, 1))
+            right_axes = figure.add_axes((0, 0, 1, 1))
+            for strip_axes, axis_col, data_range, orientation, bin_px in (
+                    (top_axes, f"{method}_1", background.x_range, "horizontal", PLOT_W),
+                    (right_axes, f"{method}_2", background.y_range, "vertical", PLOT_H)):
+                bins = sum_length_bins(df, axis_col, groups, n_bins=HIST_BINS,
+                                       value_range=data_range,
+                                       include_background=include_background)
+                draw_sum_length_hist(strip_axes, bins, groups, orientation=orientation,
+                                     log=True)
+            top_axes.set_title(title, loc="left", fontweight="bold", fontsize=12)
+        else:
+            axes.set_title(title, loc="left", fontweight="bold", fontsize=12)
 
         handles = [Line2D([], [], marker="o", linestyle="", color=group.color, markersize=6,
                           label=f"{group.label} ({group.count:,})") for group in groups.groups]
-        # The axes edge is LEGEND_GAP pixels to the left of the legend.
+        # The axes edge is LEGEND_GAP pixels to the left of the legend, plus the
+        # width of the right-hand histogram strip when there is one.
         legend = axes.legend(handles=handles, loc="upper left", frameon=False, borderpad=0,
                              borderaxespad=0, handletextpad=0.3, fontsize=10,
-                             bbox_to_anchor=(1 + LEGEND_GAP / PLOT_W, 1))
+                             bbox_to_anchor=(1 + (strip + LEGEND_GAP) / PLOT_W, 1))
         legend_w = legend.get_window_extent(canvas.get_renderer()).width
 
-        width = int(np.ceil(MARGIN_LEFT + PLOT_W + LEGEND_GAP + legend_w + MARGIN_RIGHT))
+        width = int(np.ceil(MARGIN_LEFT + PLOT_W + strip + LEGEND_GAP + legend_w + MARGIN_RIGHT))
         figure.set_size_inches(width / DPI, height / DPI)
         axes.set_position((MARGIN_LEFT / width, MARGIN_BOTTOM / height,
                            PLOT_W / width, PLOT_H / height))
+        if histograms:
+            top_axes.set_position((MARGIN_LEFT / width,
+                                   (MARGIN_BOTTOM + PLOT_H + HIST_GAP) / height,
+                                   PLOT_W / width, HIST_PX / height))
+            right_axes.set_position(((MARGIN_LEFT + PLOT_W + HIST_GAP) / width,
+                                     MARGIN_BOTTOM / height,
+                                     HIST_PX / width, PLOT_H / height))
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         canvas.print_png(str(out_path))
@@ -196,18 +250,37 @@ def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: High
 # marker is sized in pixels here rather than scaled down with the panel.
 PANEL_POINT_PX = 2.6
 PANEL_BACKGROUND_ALPHA = 0.55
+# A panel keeps its outer size so the grid compositor still lines up, so the
+# histogram strips take their depth out of the scatter. At this size they read
+# as a shape, not as a readable scale: no ticks, no labels.
+PANEL_HIST_PX = 34
+PANEL_HIST_BINS = 40
 
 
 def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroups,
-                           size: int) -> "Image.Image":
+                           size: int, histograms: str | None = None) -> "Image.Image":
     """One parameter-screen cell in the highlight style, as a PIL image.
 
     No axes, labels or legend: the grid draws those once around the panels.
     Reads without an rDNA label become the faint background; the rDNA reads are
     drawn over them in the colours the single-embedding plots use, so a reader
     can match the two.
+
+    histograms, as in save_highlight_plot, adds a bare sum-length histogram on
+    each axis within the same panel size.
     """
     from PIL import Image
+
+    from kmer_ord.vis.highlight_hist import (
+        check_variant,
+        draw_sum_length_hist,
+        require_length,
+        sum_length_bins,
+    )
+
+    check_variant(histograms)
+    if histograms is not None:
+        require_length(df)
 
     xcol, ycol = f"{method}_1", f"{method}_2"
     frame = df.dropna(subset=[xcol, ycol])
@@ -216,7 +289,8 @@ def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroup
 
     figure = Figure(figsize=(size / DPI, size / DPI), dpi=DPI, facecolor="white")
     canvas = FigureCanvasAgg(figure)
-    axes = figure.add_axes((0, 0, 1, 1))
+    share = PANEL_HIST_PX / size if histograms else 0.0
+    axes = figure.add_axes((0, 0, 1 - share, 1 - share))
     axes.set_facecolor("white")
 
     rdna_ids = groups.key.index
@@ -237,12 +311,27 @@ def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroup
     # Same padding rule as the standard panels, so the two grids line up.
     from kmer_ord.vis.embedding_plots import PARAM_SCREEN_RANGE_PAD_PX, _padded_data_range
 
-    axes.set_xlim(_padded_data_range(frame[xcol], size, PARAM_SCREEN_RANGE_PAD_PX))
-    axes.set_ylim(_padded_data_range(frame[ycol], size, PARAM_SCREEN_RANGE_PAD_PX))
+    x_range = _padded_data_range(frame[xcol], size, PARAM_SCREEN_RANGE_PAD_PX)
+    y_range = _padded_data_range(frame[ycol], size, PARAM_SCREEN_RANGE_PAD_PX)
+    axes.set_xlim(x_range)
+    axes.set_ylim(y_range)
     axes.set_xticks([])
     axes.set_yticks([])
     for spine in axes.spines.values():
         spine.set_visible(False)
+
+    if histograms:
+        include_background = histograms == "all"
+        for position, axis_col, data_range, orientation in (
+                ((0.0, 1 - share, 1 - share, share), xcol, x_range, "horizontal"),
+                ((1 - share, 0.0, share, 1 - share), ycol, y_range, "vertical")):
+            strip_axes = figure.add_axes(position)
+            strip_axes.set_facecolor("white")
+            bins = sum_length_bins(frame, axis_col, groups, n_bins=PANEL_HIST_BINS,
+                                   value_range=data_range,
+                                   include_background=include_background)
+            draw_sum_length_hist(strip_axes, bins, groups, orientation=orientation,
+                                 log=True, bare=True)
 
     canvas.draw()
     image = Image.frombuffer("RGBA", canvas.get_width_height(),

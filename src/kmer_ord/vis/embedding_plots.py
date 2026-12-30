@@ -21,6 +21,7 @@ from kmer_ord.vis.categorical_palettes import (
     NA_LABEL,
     categorical_hex_colors,
 )
+from kmer_ord.vis.highlight_hist import LENGTH_COLUMN
 from kmer_ord.vis.highlight_plots import (
     highlight_groups,
     panel_legend_key,
@@ -211,8 +212,17 @@ def plot_embeddings_from_db(db_path: Path, output_root: Path, mode: str = "all")
         if highlights:
             background = render_background(merged, xcol, ycol)
             for col, groups in highlights.items():
+                stem = method_dir / f"{method}_by_{col}_highlight"
                 save_highlight_plot(merged, method, col, groups, background,
-                                    method_dir / f"{method}_by_{col}_highlight.png")
+                                    stem.with_suffix(".png"))
+                # Sum-length marginals, when the reads carry a length. Written
+                # beside the plain variant, never in place of it.
+                if LENGTH_COLUMN in merged.columns:
+                    for variant, suffix in (("all", "_hist"), ("rdna", "_hist_rdna")):
+                        save_highlight_plot(
+                            merged, method, col, groups, background,
+                            stem.with_name(stem.name + suffix).with_suffix(".png"),
+                            histograms=variant)
 
         # Loop over continuous features
         if mode in ("continuous", "all"):
@@ -1068,10 +1078,15 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
             groups = highlight_groups(features_df, col)
             if groups is not None:
                 highlight_by_col[col] = groups
+    # The sum-length variants need the read length in the panel's frame.
+    hist_variants = (("all", "_hist"), ("rdna", "_hist_rdna")) \
+        if highlight_by_col and LENGTH_COLUMN in features_df.columns else ()
     feature_columns = ["sequence_id", *categorical_cols, *continuous_cols]
     for col in highlight_by_col:
         if col not in feature_columns:
             feature_columns.append(col)
+    if hist_variants and LENGTH_COLUMN not in feature_columns:
+        feature_columns.append(LENGTH_COLUMN)
     features_view = features_df[feature_columns].copy()
     features_view["sequence_id"] = features_view["sequence_id"].astype(str)
 
@@ -1094,6 +1109,8 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
         xcol, ycol = f"{method}_1", f"{method}_2"
         per_feature = {col: {} for col in (*categorical_cols, *continuous_cols)}
         per_highlight = {col: {} for col in highlight_by_col}
+        per_hist = {(col, variant): {} for col in highlight_by_col
+                    for variant, _ in hist_variants}
         seen_positions = set()
 
         for meta in panels_meta:
@@ -1139,6 +1156,10 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
                     per_highlight[col][position] = render_highlight_panel(
                         merged, method, groups, width
                     )
+                    for variant, _ in hist_variants:
+                        per_hist[(col, variant)][position] = render_highlight_panel(
+                            merged, method, groups, width, histograms=variant
+                        )
             finally:
                 # Drop this combination's sequence_id frame before the next file.
                 del embedding, merged
@@ -1183,3 +1204,17 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
                 mode="categorical",
                 legend_info=panel_legend_key(groups),
             )
+            for variant, suffix in hist_variants:
+                reads = "all reads" if variant == "all" else "rDNA reads only"
+                render_param_screen_feature_grid(
+                    panels=per_hist[(col, variant)],
+                    axis1_vals=axis1_vals,
+                    axis2_vals=axis2_vals,
+                    axis1_name=axis1_name,
+                    axis2_name=axis2_name,
+                    method=method,
+                    feature_col=f"{col} (rDNA highlighted, sum length, {reads})",
+                    out_path=out_dir / f"{method}_by_{col}_highlight{suffix}.png",
+                    mode="categorical",
+                    legend_info=panel_legend_key(groups),
+                )
