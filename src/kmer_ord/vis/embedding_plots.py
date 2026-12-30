@@ -23,8 +23,10 @@ from kmer_ord.vis.categorical_palettes import (
 )
 from kmer_ord.vis.highlight_plots import (
     highlight_groups,
+    panel_legend_key,
     rdna_columns,
     render_background,
+    render_highlight_panel,
     save_highlight_plot,
 )
 
@@ -1056,7 +1058,20 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
     color_keys = {
         col: _shared_categorical_color_key(features_df[col]) for col in categorical_cols
     }
+    # Readable rDNA variant: same groups, counts and colours as the
+    # single-embedding highlight plots, so the two can be read together.
+    # Computed from the whole features table, so every panel and every method
+    # shares them. A column with no labels gives None and is skipped.
+    highlight_by_col = {}
+    if mode in ("categorical", "all"):
+        for col in rdna_columns(features_df.columns):
+            groups = highlight_groups(features_df, col)
+            if groups is not None:
+                highlight_by_col[col] = groups
     feature_columns = ["sequence_id", *categorical_cols, *continuous_cols]
+    for col in highlight_by_col:
+        if col not in feature_columns:
+            feature_columns.append(col)
     features_view = features_df[feature_columns].copy()
     features_view["sequence_id"] = features_view["sequence_id"].astype(str)
 
@@ -1078,6 +1093,7 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
         axis2_name = panels_meta[0]["axis2_name"]
         xcol, ycol = f"{method}_1", f"{method}_2"
         per_feature = {col: {} for col in (*categorical_cols, *continuous_cols)}
+        per_highlight = {col: {} for col in highlight_by_col}
         seen_positions = set()
 
         for meta in panels_meta:
@@ -1119,6 +1135,10 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
                         per_feature[col][position] = (
                             img.to_pil().resize((width, height)).convert("RGBA")
                         )
+                for col, groups in highlight_by_col.items():
+                    per_highlight[col][position] = render_highlight_panel(
+                        merged, method, groups, width
+                    )
             finally:
                 # Drop this combination's sequence_id frame before the next file.
                 del embedding, merged
@@ -1149,4 +1169,17 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
                 out_path=out_dir / f"{method}_by_{col}.png",
                 mode="continuous",
                 legend_info=continuous_ranges[col],
+            )
+        for col, groups in highlight_by_col.items():
+            render_param_screen_feature_grid(
+                panels=per_highlight[col],
+                axis1_vals=axis1_vals,
+                axis2_vals=axis2_vals,
+                axis1_name=axis1_name,
+                axis2_name=axis2_name,
+                method=method,
+                feature_col=f"{col} (rDNA reads highlighted)",
+                out_path=out_dir / f"{method}_by_{col}_highlight.png",
+                mode="categorical",
+                legend_info=panel_legend_key(groups),
             )

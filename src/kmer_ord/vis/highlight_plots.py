@@ -188,3 +188,69 @@ def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: High
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         canvas.print_png(str(out_path))
+
+
+# --- parameter-screen panels ------------------------------------------------
+# A screen panel is PARAM_SCREEN_PANEL_PX across, against 1200 for a single
+# plot, so the same read must be drawn relatively larger to stay visible. The
+# marker is sized in pixels here rather than scaled down with the panel.
+PANEL_POINT_PX = 2.6
+PANEL_BACKGROUND_ALPHA = 0.55
+
+
+def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroups,
+                           size: int) -> "Image.Image":
+    """One parameter-screen cell in the highlight style, as a PIL image.
+
+    No axes, labels or legend: the grid draws those once around the panels.
+    Reads without an rDNA label become the faint background; the rDNA reads are
+    drawn over them in the colours the single-embedding plots use, so a reader
+    can match the two.
+    """
+    from PIL import Image
+
+    xcol, ycol = f"{method}_1", f"{method}_2"
+    frame = df.dropna(subset=[xcol, ycol])
+    if frame.empty:
+        return Image.new("RGBA", (size, size), (255, 255, 255, 255))
+
+    figure = Figure(figsize=(size / DPI, size / DPI), dpi=DPI, facecolor="white")
+    canvas = FigureCanvasAgg(figure)
+    axes = figure.add_axes((0, 0, 1, 1))
+    axes.set_facecolor("white")
+
+    rdna_ids = groups.key.index
+    is_rdna = frame["sequence_id"].isin(rdna_ids)
+    background = frame[~is_rdna]
+    axes.scatter(background[xcol], background[ycol], s=PANEL_POINT_PX * 0.35, linewidths=0,
+                 alpha=PANEL_BACKGROUND_ALPHA, color=HIGHLIGHT_BACKGROUND)
+
+    rdna = frame[is_rdna]
+    position = rdna["sequence_id"].map(groups.key)
+    for index in groups.draw_order:
+        reads = rdna[position == index]
+        if reads.empty:
+            continue
+        axes.scatter(reads[xcol], reads[ycol], s=PANEL_POINT_PX ** 2, linewidths=0,
+                     alpha=POINT_ALPHA, color=groups.groups[index].color)
+
+    # Same padding rule as the standard panels, so the two grids line up.
+    from kmer_ord.vis.embedding_plots import PARAM_SCREEN_RANGE_PAD_PX, _padded_data_range
+
+    axes.set_xlim(_padded_data_range(frame[xcol], size, PARAM_SCREEN_RANGE_PAD_PX))
+    axes.set_ylim(_padded_data_range(frame[ycol], size, PARAM_SCREEN_RANGE_PAD_PX))
+    axes.set_xticks([])
+    axes.set_yticks([])
+    for spine in axes.spines.values():
+        spine.set_visible(False)
+
+    canvas.draw()
+    image = Image.frombuffer("RGBA", canvas.get_width_height(),
+                             canvas.buffer_rgba(), "raw", "RGBA", 0, 1).copy()
+    return image.resize((size, size)).convert("RGBA")
+
+
+def panel_legend_key(groups: HighlightGroups) -> dict:
+    """Legend entries for the screen grid: the same labels and counts as the
+    single-embedding plots, in the shape _draw_legend_onto expects."""
+    return {f"{group.label} ({group.count:,})": group.color for group in groups.groups}
