@@ -42,6 +42,15 @@ AXIS_LABEL = "sum read length (bases, log)"
 # The silhouette itself stays opaque, since it is the thing shown through.
 GROUP_ALPHA = 0.6
 
+# The fill alone leaves an overlap ambiguous: two translucent blocks blend into
+# a third colour and neither outline is visible. Each group's shape is
+# therefore also traced along the tops of its bars, in its own colour at full
+# opacity, so the boundary of every group can be followed through the blend.
+# The silhouette gets no trace: it is context, not a group.
+OUTLINE_ALPHA = 1.0
+OUTLINE_WIDTH = 1.0
+PANEL_OUTLINE_WIDTH = 0.6
+
 
 def check_variant(histograms: str | None) -> None:
     if histograms is not None and histograms not in VARIANTS:
@@ -112,6 +121,10 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
     behind its neighbour both stay visible. A bar is one group's own summed
     length.
 
+    Over each fill, the group's shape is traced in the same colour at full
+    opacity, dropping to the floor in the bins it does not occupy. Where two
+    fills blend, the traces are what still separate them.
+
     The unlabelled reads are drawn as a silhouette behind the groups rather
     than as the base of a stack. They outweigh the labelled reads by three
     orders of magnitude here, and on a log axis a small stack sitting on a
@@ -141,6 +154,47 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
                       color=color, alpha=alpha, linewidth=0, align="center")
         return base + values
 
+    line_width = PANEL_OUTLINE_WIDTH if bare else OUTLINE_WIDTH
+
+    def trace(values: np.ndarray, color: str) -> None:
+        """The outline of one group's shape: up from the floor, across the bar
+        tops, back down to the floor, once per run of occupied bins.
+
+        Runs are separated by NaN rather than joined along the floor. A line
+        that ran along the floor between runs would stack up with every other
+        group into a solid bar at the axis, which is exactly the confusion
+        these traces are meant to remove.
+        """
+        if not values.any():
+            return
+        along: list[float] = []
+        across: list[float] = []
+        index = 0
+        while index < n_bins:
+            if values[index] <= 0:
+                index += 1
+                continue
+            end = index
+            while end + 1 < n_bins and values[end + 1] > 0:
+                end += 1
+            if along:                       # break from the previous run
+                along.append(np.nan)
+                across.append(np.nan)
+            along.append(edges[index])
+            across.append(floor)
+            for position in range(index, end + 1):
+                top = floor + values[position]
+                along.extend((edges[position], edges[position + 1]))
+                across.extend((top, top))
+            along.append(edges[end + 1])
+            across.append(floor)
+            index = end + 1
+        first, second = (along, across) if orientation == "horizontal" \
+            else (across, along)
+        axes.plot(first, second, color=color, alpha=OUTLINE_ALPHA,
+                  linewidth=line_width, solid_joinstyle="miter",
+                  solid_capstyle="butt", zorder=3)
+
     # A log axis cannot start at zero, so every bar starts at the floor.
     start = np.full(n_bins, floor, dtype=float)
     base = start
@@ -149,6 +203,9 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
                                      colors[BACKGROUND_ROW], alpha=1.0))
     for index in groups.draw_order:
         base = np.maximum(base, draw(bins[:, index], start, colors[index]))
+    # Traced after every fill, so no later fill washes a trace out.
+    for index in groups.draw_order:
+        trace(bins[:, index], colors[index])
 
     span = (floor, max(float(base.max()), floor * 10))
     if orientation == "horizontal":

@@ -25,6 +25,9 @@ from kmer_ord.vis.embedding_plots import (
     write_screen_manifest,
 )
 from kmer_ord.vis.highlight_hist import (
+    OUTLINE_ALPHA,
+    OUTLINE_WIDTH,
+    PANEL_OUTLINE_WIDTH,
     BACKGROUND_ROW,
     GROUP_ALPHA,
     draw_sum_length_hist,
@@ -138,6 +141,110 @@ class TestTheTwoVariants:
         bins = sum_length_bins(frame, "pacmap_1", _groups(frame), n_bins=3,
                                value_range=(-3.0, 3.0), include_background=True)
         assert bins[:, BACKGROUND_ROW].sum() == pytest.approx(100.0)
+
+
+class TestOutlines:
+    """Each group's shape is traced in its own colour at full opacity, so two
+    overlapping translucent fills can still be told apart."""
+
+    def _drawn(self, orientation="horizontal", bare=False):
+        from matplotlib.figure import Figure
+        frame = _frame(["A"] * 6 + ["B"] * 6 + [None] * 12, x=_spread(24),
+                       length=[10] * 24)
+        groups = _groups(frame)
+        bins = sum_length_bins(frame, "pacmap_1", groups, n_bins=6,
+                               value_range=(-3.0, 3.0), include_background=True)
+        figure = Figure(figsize=(3, 1), dpi=100)
+        axes = figure.add_subplot(111)
+        draw_sum_length_hist(axes, bins, groups, orientation=orientation,
+                             log=True, bare=bare)
+        return axes, bins, groups
+
+    def test_every_group_with_data_gets_an_outline(self):
+        axes, bins, groups = self._drawn()
+        with_data = sum(1 for index in range(len(groups.groups))
+                        if bins[:, index].any())
+        assert len(axes.lines) == with_data
+
+    def test_an_outline_carries_its_group_colour(self):
+        from matplotlib.colors import to_hex
+        axes, _bins, groups = self._drawn()
+        drawn = {to_hex(line.get_color()) for line in axes.lines}
+        for group in groups.groups:
+            assert to_hex(group.color) in drawn
+
+    def test_the_outline_is_opaque(self):
+        axes, _bins, _groups = self._drawn()
+        assert axes.lines
+        assert OUTLINE_ALPHA == 1.0
+        for line in axes.lines:
+            assert (line.get_alpha() or 1.0) == OUTLINE_ALPHA
+
+    def test_the_fill_stays_translucent_under_it(self):
+        from matplotlib.colors import to_hex
+        axes, _bins, _groups = self._drawn()
+        group_patches = [patch for patch in axes.patches
+                         if to_hex(patch.get_facecolor())
+                         != to_hex(HIGHLIGHT_BACKGROUND)]
+        assert group_patches
+        for patch in group_patches:
+            assert patch.get_alpha() == GROUP_ALPHA < 1.0
+
+    def test_the_outline_traces_the_tops_of_that_group_s_bars(self):
+        from matplotlib.colors import to_hex
+        axes, bins, groups = self._drawn()
+        positive = bins[bins > 0]
+        floor = float(positive.min()) * 0.5
+        tops = {to_hex(line.get_color()): max(line.get_ydata())
+                for line in axes.lines}
+        for index, group in enumerate(groups.groups):
+            if bins[:, index].any():
+                assert tops[to_hex(group.color)] == pytest.approx(
+                    float(bins[:, index].max()) + floor, rel=1e-6)
+
+    def test_the_trace_closes_down_to_the_floor_at_each_end(self):
+        """So a group reads as a closed shape, not a floating cap."""
+        axes, bins, _groups = self._drawn()
+        positive = bins[bins > 0]
+        floor = float(positive.min()) * 0.5
+        assert any(np.nanmin(line.get_ydata()) == pytest.approx(floor)
+                   for line in axes.lines)
+
+    def test_the_trace_breaks_over_an_empty_bin(self):
+        """A gap in the bars must be a gap in the line, not a run along the
+        floor: those baseline runs pile up into a solid bar at the axis."""
+        from matplotlib.figure import Figure
+        frame = _frame(["A", "A", "A"], x=[-2.5, 2.5, 2.4], length=[10, 10, 10])
+        groups = _groups(frame)
+        bins = sum_length_bins(frame, "pacmap_1", groups, n_bins=6,
+                               value_range=(-3.0, 3.0), include_background=False)
+        empty = [i for i in range(6) if bins[i, 0] == 0]
+        assert empty, "fixture must leave a bin empty"
+        figure = Figure(figsize=(3, 1), dpi=100)
+        axes = figure.add_subplot(111)
+        draw_sum_length_hist(axes, bins, groups, orientation="horizontal",
+                             log=True)
+        assert np.isnan(axes.lines[0].get_ydata()).any()
+
+    def test_orientation_swaps_the_outline_axes(self):
+        flat, _b, _g = self._drawn("horizontal")
+        upright, _b2, _g2 = self._drawn("vertical")
+        assert max(flat.lines[0].get_xdata()) <= 1.0
+        assert max(upright.lines[0].get_ydata()) <= 1.0
+        assert max(upright.lines[0].get_xdata()) > 1.0
+
+    def test_a_panel_outline_is_thinner(self):
+        full, _b, _g = self._drawn(bare=False)
+        panel, _b2, _g2 = self._drawn(bare=True)
+        assert panel.lines[0].get_linewidth() == PANEL_OUTLINE_WIDTH
+        assert full.lines[0].get_linewidth() == OUTLINE_WIDTH
+        assert PANEL_OUTLINE_WIDTH < OUTLINE_WIDTH
+
+    def test_the_background_silhouette_has_no_outline(self):
+        from matplotlib.colors import to_hex
+        axes, _bins, _groups = self._drawn()
+        drawn = {to_hex(line.get_color()) for line in axes.lines}
+        assert to_hex(HIGHLIGHT_BACKGROUND) not in drawn
 
 
 class TestDrawing:
