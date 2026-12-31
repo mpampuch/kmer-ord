@@ -42,6 +42,10 @@ AXIS_LABEL = "sum read length (bases, log)"
 # The silhouette itself stays opaque, since it is the thing shown through.
 GROUP_ALPHA = 0.6
 
+# Tiara's background regions: a shade more transparent than the groups, so
+# the bright rDNA bars still come first.
+REGION_ALPHA = 0.5
+
 # The fill alone leaves an overlap ambiguous: two translucent blocks blend into
 # a third colour and neither outline is visible. Each group's shape is
 # therefore also traced along the tops of its bars, in its own colour at full
@@ -67,18 +71,24 @@ def require_length(frame: pd.DataFrame) -> None:
 
 def sum_length_bins(frame: pd.DataFrame, axis_col: str, groups: HighlightGroups,
                     n_bins: int, value_range: tuple[float, float],
-                    include_background: bool) -> np.ndarray:
+                    include_background: bool,
+                    background_masks: list | None = None) -> np.ndarray:
     """Summed `Length` per bin and group, shaped (n_bins, n_columns).
 
     Columns are the highlight groups in legend order; with
     include_background a final column holds every read that carries no rDNA
-    label at all. value_range is the range the scatter is drawn over, so a bar
+    label at all; with background_masks — Tiara's regions, largest first, as
+    (label, mask, colour) — that one column becomes one per region, so the
+    silhouette under the groups is the same map the scatter is drawn on. value_range is the range the scatter is drawn over, so a bar
     sits above the points it counts. Reads outside it are dropped, and the
     last bin includes its right edge, as `numpy.histogram` does.
     """
     require_length(frame)
     n_groups = len(groups.groups)
-    columns = n_groups + (1 if include_background else 0)
+    n_background = 0
+    if include_background:
+        n_background = len(background_masks) if background_masks else 1
+    columns = n_groups + n_background
     bins = np.zeros((n_bins, columns), dtype=float)
 
     position = frame["sequence_id"].map(groups.key)
@@ -95,20 +105,26 @@ def sum_length_bins(frame: pd.DataFrame, axis_col: str, groups: HighlightGroups,
 
     for index in range(n_groups):
         fill(index, usable & is_rdna & (position == index))
-    if include_background:
+    if include_background and background_masks:
+        for offset, (_label, mask, _color) in enumerate(background_masks):
+            fill(n_groups + offset, usable & ~is_rdna & mask.to_numpy())
+    elif include_background:
         fill(n_groups, usable & ~is_rdna)
     return bins
 
 
-def _colors(groups: HighlightGroups, columns: int) -> list[str]:
+def _colors(groups: HighlightGroups, columns: int,
+            background_colors: list[str] | None = None) -> list[str]:
     colors = [group.color for group in groups.groups]
-    if columns > len(colors):
-        colors.append(HIGHLIGHT_BACKGROUND)
+    missing = columns - len(colors)
+    if missing > 0:
+        colors += (background_colors or [HIGHLIGHT_BACKGROUND] * missing)[:missing]
     return colors
 
 
 def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
-                         orientation: str, log: bool, bare: bool = False) -> None:
+                         orientation: str, log: bool, bare: bool = False,
+                         background_colors: list[str] | None = None) -> None:
     """Stacked bars of summed length along one axis of a highlight plot.
 
     orientation is "horizontal" for the strip above the plot (bars rise) and
@@ -137,7 +153,8 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
     edges = np.linspace(0.0, 1.0, n_bins + 1)
     centres = (edges[:-1] + edges[1:]) / 2
     width = edges[1] - edges[0]
-    colors = _colors(groups, columns)
+    colors = _colors(groups, columns, background_colors)
+    n_background = columns - len(groups.groups)
 
     positive = bins[bins > 0]
     floor = float(positive.min()) * 0.5 if positive.size else 1.0
@@ -198,9 +215,18 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
     # A log axis cannot start at zero, so every bar starts at the floor.
     start = np.full(n_bins, floor, dtype=float)
     base = start
-    if columns > len(groups.groups):
-        base = np.maximum(base, draw(bins[:, BACKGROUND_ROW], start,
-                                     colors[BACKGROUND_ROW], alpha=1.0))
+    # The background columns are the map under the groups. One opaque grey
+    # silhouette is drawn as-is; Tiara's regions overlap each other, so they
+    # take the same treatment as the groups — translucent fill, own-colour
+    # trace — and a region hidden behind a taller one can still be followed.
+    for offset in range(n_background):
+        column = len(groups.groups) + offset
+        alpha = 1.0 if n_background == 1 else REGION_ALPHA
+        base = np.maximum(base, draw(bins[:, column], start, colors[column], alpha=alpha))
+    if n_background > 1:
+        for offset in range(n_background):
+            column = len(groups.groups) + offset
+            trace(bins[:, column], colors[column])
     for index in groups.draw_order:
         base = np.maximum(base, draw(bins[:, index], start, colors[index]))
     # Traced after every fill, so no later fill washes a trace out.
