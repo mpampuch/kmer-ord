@@ -247,6 +247,37 @@ class TestDrawing:
         assert not inside.any(), \
             "a bar drawn at full opacity hides the silhouette behind it"
 
+    def test_the_groups_are_overlaid_not_stacked(self):
+        """Every group starts at the same floor, so a bar is that group's own
+        total and the group behind it stays visible through the alpha."""
+        frame = _frame(["A"] * 5 + ["B"] * 5, x=np.zeros(10),
+                       length=[10] * 5 + [100] * 5)
+        groups = _groups(frame)
+        bins = sum_length_bins(frame, "pacmap_1", groups, n_bins=1,
+                               value_range=(-1.0, 1.0), include_background=False)
+        figure, axes = self._axes()
+
+        draw_sum_length_hist(axes, bins, groups, orientation="horizontal", log=True)
+
+        bottoms = {round(patch.get_y(), 9) for patch in axes.patches}
+        assert len(bottoms) == 1, "a stacked bar would start on top of its neighbour"
+        heights = sorted(round(patch.get_height(), 6) for patch in axes.patches)
+        assert heights[-1] > heights[0], "each bar is its own group's total"
+
+    def test_a_group_behind_a_shorter_one_is_still_visible(self):
+        """The taller group shows above the shorter one drawn over it."""
+        frame = _frame(["A"] * 5 + ["B"] * 2, x=np.zeros(7),
+                       length=[100] * 5 + [10] * 2)
+        groups = _groups(frame)
+        bins = sum_length_bins(frame, "pacmap_1", groups, n_bins=1,
+                               value_range=(-1.0, 1.0), include_background=False)
+        figure, axes = self._axes()
+
+        draw_sum_length_hist(axes, bins, groups, orientation="horizontal", log=True)
+
+        tops = sorted(patch.get_y() + patch.get_height() for patch in axes.patches)
+        assert tops[-1] > tops[0]
+
     def test_vertical_bars_run_along_the_other_axis(self):
         frame = _frame(["A"] * 6, x=_spread(6), length=[10] * 6)
         groups = _groups(frame)

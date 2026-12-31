@@ -6,9 +6,14 @@ a histogram along each axis, stacked by category, whose bars are the summed
 span of the sequences in the bin rather than their number. The same idea here:
 the span of a read is its `Length`, so a bar is a number of bases.
 
-Two variants. `all` stacks every read, the unlabelled ones in the background
-grey, so the labelled groups are seen in proportion to the whole sample.
-`rdna` stacks only the rDNA reads, so the small labelled fraction fills the
+The groups are drawn overlaid rather than stacked: every bar starts at the
+same floor, so a bar is that group's own summed length and a group behind a
+shorter one is still readable through the alpha. Stacked bars hid both the
+grey mass and each other.
+
+Two variants. `all` draws every read, the unlabelled ones as a background
+grey silhouette, so the labelled groups are seen against the whole sample.
+`rdna` draws only the rDNA reads, so the small labelled fraction fills the
 axis. Which reads are in the plot is the only difference; the binning,
 colours and order are shared.
 """
@@ -30,13 +35,12 @@ BACKGROUND_ROW = -1
 AXIS_LABEL = "sum read length (bases, log)"
 
 # The coloured bars are drawn over the grey silhouette of the unlabelled
-# reads, and the groups are stacked against each other. At full opacity each
-# bar hides whatever it covers, so where a group sits inside the sample's own
-# mass cannot be read off the figure. Partial transparency lets the grey and
-# the neighbouring group show through the overlap while the hue stays
-# identifiable; the silhouette itself stays opaque, since it is the thing
-# being shown through.
-GROUP_ALPHA = 0.7
+# reads and over each other. At full opacity the front bar hides whatever it
+# covers; transparency lets the grey and the group behind show through while
+# the hue stays identifiable. 0.6 was chosen by eye on a real figure: 0.8 is
+# hard to tell from opaque, 0.5 washes the smaller groups out of the legend.
+# The silhouette itself stays opaque, since it is the thing shown through.
+GROUP_ALPHA = 0.6
 
 
 def check_variant(histograms: str | None) -> None:
@@ -103,15 +107,18 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
     axis is logarithmic, floored just under the smallest non-zero bar. bare
     drops the ticks, labels and spines, for a parameter-screen panel.
 
-    The coloured bars carry GROUP_ALPHA so the silhouette behind them, and a
-    group behind its neighbour, stay visible through the overlap.
+    Every bar starts at the same floor: the groups are overlaid, not stacked,
+    and each carries GROUP_ALPHA, so the silhouette behind them and a group
+    behind its neighbour both stay visible. A bar is one group's own summed
+    length.
 
     The unlabelled reads are drawn as a silhouette behind the groups rather
-    than as the base of one stack. They outweigh the labelled reads by three
+    than as the base of a stack. They outweigh the labelled reads by three
     orders of magnitude here, and on a log axis a small stack sitting on a
     large one is an invisible sliver; drawn behind, the grey still gives the
-    scale of the sample and the coloured groups stay legible. The coloured
-    groups are stacked among themselves, so their bar is their joint total.
+    scale of the sample and the coloured groups stay legible.
+
+    The largest group is drawn first, so the rare ones end up in front.
     """
     n_bins, columns = bins.shape
     edges = np.linspace(0.0, 1.0, n_bins + 1)
@@ -134,16 +141,14 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
                       color=color, alpha=alpha, linewidth=0, align="center")
         return base + values
 
-    # A log axis cannot start at zero, so every stack starts at the floor.
+    # A log axis cannot start at zero, so every bar starts at the floor.
     start = np.full(n_bins, floor, dtype=float)
-    highest = start
-    if columns > len(groups.groups):
-        highest = draw(bins[:, BACKGROUND_ROW], start, colors[BACKGROUND_ROW],
-                       alpha=1.0)
     base = start
+    if columns > len(groups.groups):
+        base = np.maximum(base, draw(bins[:, BACKGROUND_ROW], start,
+                                     colors[BACKGROUND_ROW], alpha=1.0))
     for index in groups.draw_order:
-        base = draw(bins[:, index], base, colors[index])
-    base = np.maximum(base, highest)
+        base = np.maximum(base, draw(bins[:, index], start, colors[index]))
 
     span = (floor, max(float(base.max()), floor * 10))
     if orientation == "horizontal":
