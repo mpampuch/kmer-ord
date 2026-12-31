@@ -29,6 +29,15 @@ BACKGROUND_ROW = -1
 
 AXIS_LABEL = "sum read length (bases, log)"
 
+# The coloured bars are drawn over the grey silhouette of the unlabelled
+# reads, and the groups are stacked against each other. At full opacity each
+# bar hides whatever it covers, so where a group sits inside the sample's own
+# mass cannot be read off the figure. Partial transparency lets the grey and
+# the neighbouring group show through the overlap while the hue stays
+# identifiable; the silhouette itself stays opaque, since it is the thing
+# being shown through.
+GROUP_ALPHA = 0.7
+
 
 def check_variant(histograms: str | None) -> None:
     if histograms is not None and histograms not in VARIANTS:
@@ -94,6 +103,9 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
     axis is logarithmic, floored just under the smallest non-zero bar. bare
     drops the ticks, labels and spines, for a parameter-screen panel.
 
+    The coloured bars carry GROUP_ALPHA so the silhouette behind them, and a
+    group behind its neighbour, stay visible through the overlap.
+
     The unlabelled reads are drawn as a silhouette behind the groups rather
     than as the base of one stack. They outweigh the labelled reads by three
     orders of magnitude here, and on a log axis a small stack sitting on a
@@ -110,22 +122,24 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
     positive = bins[bins > 0]
     floor = float(positive.min()) * 0.5 if positive.size else 1.0
 
-    def draw(values: np.ndarray, base: np.ndarray, color: str) -> np.ndarray:
+    def draw(values: np.ndarray, base: np.ndarray, color: str,
+             alpha: float = GROUP_ALPHA) -> np.ndarray:
         if not values.any():
             return base
         if orientation == "horizontal":
             axes.bar(centres, values, width=width, bottom=base,
-                     color=color, linewidth=0, align="center")
+                     color=color, alpha=alpha, linewidth=0, align="center")
         else:
             axes.barh(centres, values, height=width, left=base,
-                      color=color, linewidth=0, align="center")
+                      color=color, alpha=alpha, linewidth=0, align="center")
         return base + values
 
     # A log axis cannot start at zero, so every stack starts at the floor.
     start = np.full(n_bins, floor, dtype=float)
     highest = start
     if columns > len(groups.groups):
-        highest = draw(bins[:, BACKGROUND_ROW], start, colors[BACKGROUND_ROW])
+        highest = draw(bins[:, BACKGROUND_ROW], start, colors[BACKGROUND_ROW],
+                       alpha=1.0)
     base = start
     for index in groups.draw_order:
         base = draw(bins[:, index], base, colors[index])

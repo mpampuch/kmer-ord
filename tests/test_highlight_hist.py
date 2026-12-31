@@ -26,6 +26,7 @@ from kmer_ord.vis.embedding_plots import (
 )
 from kmer_ord.vis.highlight_hist import (
     BACKGROUND_ROW,
+    GROUP_ALPHA,
     draw_sum_length_hist,
     sum_length_bins,
 )
@@ -183,6 +184,68 @@ class TestDrawing:
         draw_sum_length_hist(axes, bins, groups, orientation="horizontal", log=True)
 
         figure.canvas.draw()  # the log limits must be usable
+
+    def test_the_group_bars_are_translucent(self):
+        """The grey silhouette sits behind them; alpha is what lets it show."""
+        frame = _frame(["A"] * 3 + ["B"] * 3 + [None] * 10, x=_spread(16),
+                       length=[10] * 16)
+        groups = _groups(frame)
+        bins = sum_length_bins(frame, "pacmap_1", groups, n_bins=4,
+                               value_range=(-3.0, 3.0), include_background=True)
+        figure, axes = self._axes()
+
+        draw_sum_length_hist(axes, bins, groups, orientation="horizontal", log=True)
+
+        from matplotlib.colors import to_hex
+        grey = to_hex(HIGHLIGHT_BACKGROUND)
+        group_alphas, background_alphas = [], []
+        for patch in axes.patches:
+            alpha = patch.get_facecolor()[3]
+            (background_alphas if to_hex(patch.get_facecolor()) == grey
+             else group_alphas).append(alpha)
+        assert group_alphas and background_alphas
+        assert all(a == pytest.approx(GROUP_ALPHA) for a in group_alphas)
+        assert all(a == pytest.approx(1.0) for a in background_alphas), \
+            "the silhouette is what shows through; it stays opaque"
+
+    def test_the_rdna_only_variant_is_translucent_too(self):
+        """No background column there, but the groups still overlap each other."""
+        frame = _frame(["A"] * 4 + ["B"] * 4, x=_spread(8), length=[10] * 8)
+        groups = _groups(frame)
+        bins = sum_length_bins(frame, "pacmap_1", groups, n_bins=4,
+                               value_range=(-3.0, 3.0), include_background=False)
+        figure, axes = self._axes()
+
+        draw_sum_length_hist(axes, bins, groups, orientation="horizontal", log=True)
+
+        assert axes.patches
+        assert all(patch.get_facecolor()[3] == pytest.approx(GROUP_ALPHA)
+                   for patch in axes.patches)
+
+    def test_alpha_is_a_partial_transparency(self):
+        assert 0.0 < GROUP_ALPHA < 1.0
+
+    def test_the_grey_shows_through_a_coloured_bar(self):
+        """Rendered: a pixel inside a group bar is not the flat group colour."""
+        from matplotlib.colors import to_rgb
+        frame = _frame(["A"] * 4 + [None] * 40, x=np.zeros(44), length=[10] * 44)
+        groups = _groups(frame)
+        bins = sum_length_bins(frame, "pacmap_1", groups, n_bins=1,
+                               value_range=(-1.0, 1.0), include_background=True)
+        figure, axes = self._axes()
+        axes.set_position([0.0, 0.0, 1.0, 1.0])
+
+        draw_sum_length_hist(axes, bins, groups, orientation="horizontal",
+                             log=True, bare=True)
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        canvas = FigureCanvasAgg(figure)
+        canvas.draw()
+        pixels = np.asarray(canvas.buffer_rgba())[:, :, :3] / 255.0
+
+        flat = np.asarray(to_rgb(groups.groups[0].color))
+        inside = np.abs(pixels - flat).sum(axis=2) < 0.02
+        assert not inside.any(), \
+            "a bar drawn at full opacity hides the silhouette behind it"
 
     def test_vertical_bars_run_along_the_other_axis(self):
         frame = _frame(["A"] * 6, x=_spread(6), length=[10] * 6)
