@@ -29,17 +29,19 @@ HIGHLIGHT_PALETTE = (
 # Tiara's class_combined, for the background layer of a combined plot. The
 # rDNA groups are drawn as bright points over these, so the tints stay pale.
 #
-# Tiara's seven values are merged into four named regions plus the grey. The
-# merge keeps the map readable: "prokarya" and "archaea" together are under 3%
-# of reads here, and the two organelle calls belong together. Pale tints this
-# close cannot be told apart under colour-vision deficiency, so the regions
-# carry their names on the plot itself and identity never rests on the colour.
+# One region per class_combined value, under Tiara's own name for it. Pale
+# tints this close cannot all be told apart under colour-vision deficiency, so
+# single plots also carry the region names on the map where there is room.
 TIARA_REGIONS = (
     ("eukarya", ("eukarya",), "#b9d7f2"),
     ("bacteria", ("bacteria",), "#f6d6ae"),
-    ("other prokaryote", ("prokarya", "archaea"), "#b7e0b7"),
-    ("organelle", ("mitochondrion", "plastid"), "#e8bcd8"),
+    ("prokarya", ("prokarya",), "#cdc2ee"),
+    ("archaea", ("archaea",), "#ebe38f"),
+    ("mitochondrion", ("mitochondrion",), "#e8bcd8"),
+    ("plastid", ("plastid",), "#b7e0b7"),
 )
+TIARA_MISSING_LABEL = "no value"  # class_combined is NULL
+TIARA_MISSING = "#c2c2c2"
 TIARA_UNKNOWN_LABEL = "unknown"
 TIARA_UNKNOWN = "#e4e4e4"
 TIARA_COLUMN = "class_combined"

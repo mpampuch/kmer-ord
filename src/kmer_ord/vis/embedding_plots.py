@@ -60,6 +60,7 @@ PARAM_SCREEN_ROW_LABEL_W = 95
 # after the last column and last row so that border is inside the PNG.
 PARAM_SCREEN_RANGE_PAD_PX = 4
 PARAM_SCREEN_EDGE_PAD = 8
+PARAM_SCREEN_HIST_LABEL_H = 36  # under the grid, when the histograms share a scale
 SCREEN_MANIFEST_NAME = "manifest.tsv"
 SCREEN_MANIFEST_COLUMNS = (
     "filename",
@@ -499,6 +500,63 @@ def _draw_legend_onto(pil_img, color_key, swatch=14, row_h=20, padding=8):
     return composite
 
 
+def _draw_legend_sections_onto(pil_img, sections, swatch=14, row_h=20, padding=8):
+    """Like _draw_legend_onto, for several separate legends.
+
+    sections is a list of (title, color_key, marker), marker being "dot" or
+    "square". Each gets its own titled box, stacked at the right edge."""
+    sections = [section for section in sections if section[1]]
+    if not sections:
+        return pil_img
+
+    try:
+        font = ImageFont.truetype("arial.ttf", 13)
+    except Exception:
+        font = ImageFont.load_default()
+
+    measurer = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+
+    def text_w(text):
+        return measurer.textbbox((0, 0), str(text), font=font)[2]
+
+    box_w = padding * 2 + max(
+        max(text_w(title), *(swatch + padding + text_w(label) for label in key))
+        for title, key, _ in sections
+    )
+    gap = padding * 2
+    heights = [padding * 2 + row_h * (len(key) + 1) for _, key, _ in sections]
+    legend_h = padding * 2 + sum(heights) + gap * (len(sections) - 1)
+
+    composite = Image.new(
+        "RGBA",
+        (pil_img.width + box_w + padding * 2, max(pil_img.height, legend_h)),
+        (255, 255, 255, 255),
+    )
+    composite.paste(pil_img, (0, 0), pil_img)
+    draw = ImageDraw.Draw(composite)
+
+    left = pil_img.width + padding
+    top = padding
+    for (title, key, marker), box_h in zip(sections, heights):
+        draw.rectangle([left, top, left + box_w, top + box_h], outline="#999999")
+        x, y = left + padding, top + padding
+        # Stroked in its own colour: the default font has no bold face.
+        draw.text((x, y - 1), title, fill="black", font=font,
+                  stroke_width=0.4, stroke_fill="black")
+        y += row_h
+        for label, color in key.items():
+            box = [x, y, x + swatch, y + swatch]
+            if marker == "dot":
+                draw.ellipse([x + 2, y + 2, x + swatch - 2, y + swatch - 2], fill=color)
+            else:
+                draw.rectangle(box, fill=color, outline="black")
+            draw.text((x + swatch + padding, y - 1), str(label), fill="black", font=font)
+            y += row_h
+        top += box_h + gap
+
+    return composite
+
+
 def _add_categorical_legend(img, color_key, **kwargs):
     """Datashader-Image entry point for _draw_legend_onto."""
     return _draw_legend_onto(img.to_pil().convert("RGBA"), color_key, **kwargs)
@@ -891,6 +949,38 @@ def load_screen_panels(screen_dir: Path, method: str) -> list[dict]:
     return _panels_from_filenames(screen_dir, method)
 
 
+def _draw_hist_scale(composite, span, n_rows, n_cols, width, height, padding):
+    """Decade ticks and labels of the panels' shared histogram scale."""
+    from kmer_ord.vis.highlight_hist import decade_ticks
+    from kmer_ord.vis.highlight_plots import PANEL_HIST_SCALED_PX as strip
+
+    try:
+        font = ImageFont.truetype("arial.ttf", 10)
+    except Exception:
+        font = ImageFont.load_default(10)
+    draw = ImageDraw.Draw(composite)
+    left = PARAM_SCREEN_ROW_LABEL_W
+    top = PARAM_SCREEN_TITLE_H + PARAM_SCREEN_COL_LABEL_H
+    bottom = top + n_rows * height + (n_rows - 1) * padding
+    for fraction, label in decade_ticks(span):
+        length = 5 if label else 2
+        for row in range(n_rows):
+            y = round(top + row * (height + padding) + strip * (1 - fraction))
+            draw.line([left - length, y, left - 1, y], fill="#333333")
+            if label:
+                draw.text((left - length - 2, y), label, fill="#333333", font=font, anchor="rm")
+        for col in range(n_cols):
+            x = round(left + col * (width + padding) + width - strip * (1 - fraction))
+            draw.line([x, bottom + 1, x, bottom + length], fill="#333333")
+            if label:
+                # Upright labels would run into each other in a strip this narrow.
+                box = draw.textbbox((0, 0), label, font=font)
+                tag = Image.new("RGBA", (box[2] + 1, box[3] + 1), (255, 255, 255, 0))
+                ImageDraw.Draw(tag).text((0, 0), label, fill="#333333", font=font)
+                tag = tag.rotate(90, expand=True)
+                composite.paste(tag, (x - (box[1] + box[3]) // 2, bottom + length + 2), tag)
+
+
 def render_param_screen_feature_grid(
     panels: dict,
     axis1_vals: list,
@@ -906,11 +996,16 @@ def render_param_screen_feature_grid(
     height: int = PARAM_SCREEN_PANEL_PX,
     padding: int = PARAM_SCREEN_PADDING,
     border: int = 1,
+    hist_span: tuple[float, float] | None = None,
 ) -> Path | None:
     """Composite one feature's panels. Rows are axis1, columns are axis2.
 
     Each panel is already scaled to its own coordinate range. legend_info is
-    a category colour key, or a (vmin, vmax) pair for a continuous feature.
+    a category colour key, a list of (title, colour key, marker) sections for
+    separate legends, or a (vmin, vmax) pair for a continuous feature.
+    hist_span is the log scale the panels' histograms were drawn on, when they
+    share one: its labels go left of each row, for the strips above the maps,
+    and under each column, for the strips beside them.
     """
     if not panels:
         return None
@@ -926,7 +1021,7 @@ def render_param_screen_feature_grid(
         + PARAM_SCREEN_COL_LABEL_H
         + n_rows * height
         + (n_rows - 1) * padding
-        + PARAM_SCREEN_EDGE_PAD
+        + (PARAM_SCREEN_HIST_LABEL_H if hist_span else PARAM_SCREEN_EDGE_PAD)
     )
 
     try:
@@ -934,8 +1029,9 @@ def render_param_screen_feature_grid(
     except Exception:
         font = ImageFont.load_default()
 
+    # Plain hyphens: PIL's fallback font has no dash glyph.
     title = (
-        f"{method.upper()} parameter screen  —  {feature_col}  —  "
+        f"{method.upper()} parameter screen  -  {feature_col}  -  "
         f"rows: {axis1_name}   columns: {axis2_name}"
     )
     # A one-column screen is narrower than this title. Grow the canvas so the
@@ -969,8 +1065,14 @@ def render_param_screen_feature_grid(
             composite.paste(panel, (x, y), panel)
             draw.rectangle([x, y, x + width, y + height], outline="black", width=border)
 
+    if hist_span:
+        _draw_hist_scale(composite, hist_span, n_rows, n_cols, width, height, padding)
+
     if mode == "categorical" and legend_info:
-        composite = _draw_legend_onto(composite, legend_info)
+        if isinstance(legend_info, list):
+            composite = _draw_legend_sections_onto(composite, legend_info)
+        else:
+            composite = _draw_legend_onto(composite, legend_info)
     elif mode == "continuous" and legend_info is not None:
         vmin, vmax = legend_info
         composite = _draw_colorbar_onto(composite, vmin, vmax, CET_L17)

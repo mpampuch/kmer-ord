@@ -193,14 +193,12 @@ class TestOutlines:
     def test_the_outline_traces_the_tops_of_that_group_s_bars(self):
         from matplotlib.colors import to_hex
         axes, bins, groups = self._drawn()
-        positive = bins[bins > 0]
-        floor = float(positive.min()) * 0.5
         tops = {to_hex(line.get_color()): max(line.get_ydata())
                 for line in axes.lines}
         for index, group in enumerate(groups.groups):
             if bins[:, index].any():
                 assert tops[to_hex(group.color)] == pytest.approx(
-                    float(bins[:, index].max()) + floor, rel=1e-6)
+                    float(bins[:, index].max()), rel=1e-6)
 
     def test_the_trace_closes_down_to_the_floor_at_each_end(self):
         """So a group reads as a closed shape, not a floating cap."""

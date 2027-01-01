@@ -13,6 +13,7 @@ from matplotlib.colors import to_hex
 from kmer_ord.vis.categorical_palettes import (
     HIGHLIGHT_BACKGROUND,
     TIARA_COLUMN,
+    TIARA_MISSING_LABEL,
     TIARA_REGIONS,
     TIARA_UNKNOWN,
     TIARA_UNKNOWN_LABEL,
@@ -48,17 +49,17 @@ def _frame(n=400, seed=0):
 
 
 class TestTheRegions:
-    def test_tiaras_seven_classes_become_four_regions_and_a_grey(self):
+    def test_every_class_combined_value_is_its_own_region(self):
         masks = tiara_region_masks(_frame())
         labels = {label for label, _mask, _color in masks}
         assert labels == {TIARA_UNKNOWN_LABEL, "eukarya", "bacteria",
-                          "other prokaryote", "organelle"}
+                          "prokarya", "archaea", "mitochondrion", "plastid"}
 
     def test_a_region_holds_every_read_of_its_classes(self):
         frame = _frame()
         masks = {label: mask for label, mask, _ in tiara_region_masks(frame)}
-        assert int(masks["organelle"].sum()) == 20      # mitochondrion + plastid
-        assert int(masks["other prokaryote"].sum()) == 30   # prokarya + archaea
+        for label, mask in masks.items():
+            assert int(mask.sum()) == int((frame[TIARA_COLUMN] == label).sum())
 
     def test_every_read_lands_in_exactly_one_region(self):
         frame = _frame()
@@ -66,12 +67,12 @@ class TestTheRegions:
         assert int(sum(mask.astype(int) for mask in masks).max()) == 1
         assert int(sum(mask.sum() for mask in masks)) == len(frame)
 
-    def test_an_unrecognised_class_falls_to_unknown(self):
+    def test_an_unrecognised_class_is_unknown_and_a_null_has_no_value(self):
         frame = _frame()
         frame.loc[0, TIARA_COLUMN] = "something new"
         frame.loc[1, TIARA_COLUMN] = None
         masks = {label: mask for label, mask, _ in tiara_region_masks(frame)}
-        assert bool(masks[TIARA_UNKNOWN_LABEL][0]) and bool(masks[TIARA_UNKNOWN_LABEL][1])
+        assert bool(masks[TIARA_UNKNOWN_LABEL][0]) and bool(masks[TIARA_MISSING_LABEL][1])
 
     def test_regions_come_back_largest_first(self):
         sizes = [int(mask.sum()) for _l, mask, _c in tiara_region_masks(_frame())]
@@ -96,7 +97,8 @@ class TestTheBackgroundImage:
     def test_the_regions_carry_their_counts(self):
         background = render_background(_frame(), "pacmap_1", "pacmap_2", tiara=True)
         counts = {region.label: region.count for region in background.regions}
-        assert counts["organelle"] == 20
+        assert counts["mitochondrion"] == 15
+        assert counts["plastid"] == 5
         assert counts["eukarya"] == 200
 
     def test_a_region_name_is_placed_inside_the_plot(self):
@@ -189,3 +191,32 @@ class TestTheFigures:
         key = panel_legend_key(groups, background)
         assert len(key) == len(groups.groups) + len(background.regions)
         assert list(key)[len(groups.groups)].endswith("background")
+
+
+class TestTheGcField:
+    def test_it_leaves_the_reads_alone_and_darkens_with_gc(self):
+        from kmer_ord.vis.highlight_plots import paint_gc_field
+        image = np.ones((100, 300, 3))
+        gc = np.full((100, 300), np.nan)
+        gc[40:60, 40:60], gc[40:60, 240:260] = 35.0, 65.0
+        image[np.isfinite(gc)] = (0.2, 0.4, 0.6)
+        out = paint_gc_field(image, gc)
+        assert (out[np.isfinite(gc)] == (0.2, 0.4, 0.6)).all()
+        assert out[50, 265, 0] < out[50, 65, 0] < 1     # high GC darker than low
+        assert (out[:, 150] == 1).all()                 # far from any read: white
+
+
+class TestTheSourceShapes:
+    def test_every_rdna_read_gets_one_shape_by_its_source(self):
+        from kmer_ord.vis.highlight_plots import source_markers
+        rdna = pd.DataFrame({"rdna_taxonomy_source": ["silva", "pr2", "PR2", None, "gtdb"]})
+        found = {name: list(mask) for name, _marker, _area, mask in source_markers(rdna)}
+        assert found == {"SILVA": [True, False, False, False, False],
+                         "PR2": [False, True, True, False, False],
+                         "other source": [False, False, False, True, True]}
+        assert len({marker for _n, marker, _a, _m in source_markers(rdna)}) == 3
+
+    def test_without_the_column_every_read_is_a_circle(self):
+        from kmer_ord.vis.highlight_plots import source_markers
+        (_name, marker, _area, mask), = source_markers(pd.DataFrame({"x": [1, 2]}))
+        assert marker == "o" and mask.all()

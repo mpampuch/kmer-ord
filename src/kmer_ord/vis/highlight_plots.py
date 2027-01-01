@@ -16,13 +16,16 @@ import numpy as np
 import pandas as pd
 from matplotlib import rc_context
 from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.colors import to_rgb
+from matplotlib.colors import LinearSegmentedColormap, to_rgb
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
 from matplotlib.patheffects import withStroke
 
 from kmer_ord.vis.categorical_palettes import (
     TIARA_COLUMN,
+    TIARA_MISSING,
+    TIARA_MISSING_LABEL,
     TIARA_REGIONS,
     TIARA_UNKNOWN,
     TIARA_UNKNOWN_LABEL,
@@ -37,10 +40,13 @@ RDNA_PREFIX = "rdna_"
 PLOT_W, PLOT_H = 1200, 960
 MARGIN_LEFT, MARGIN_BOTTOM, MARGIN_TOP, MARGIN_RIGHT = 50, 50, 60, 24
 LEGEND_GAP = 16
+LEGEND_PAD, LEGEND_BOX_GAP = 12, 14   # inside a legend's box, and between boxes
 DPI = 170
 POINT_AREA = 9          # points squared: about 7 px across at DPI
 POINT_ALPHA = 0.8
 LABEL_GAP = 0.07   # closest two region names may sit, as a share of the axis
+LABEL_ALPHA = 0.65  # region names, so the map shows through them
+LABEL_MIN_FRACTION = 0.001  # smallest share of reads that gets a name on the map
 RANGE_PAD_PX = 12       # keeps a coloured point on the edge inside the axes
 
 # Sum-length marginal histograms, when asked for: a strip above the plot and
@@ -52,6 +58,27 @@ HIST_BINS = 120
 
 _METHOD_NAMES = {"pacmap": "PaCMAP", "localmap": "LocalMAP", "umap": "UMAP",
                  "tsne": "t-SNE", "trimap": "TriMap", "pca": "PCA"}
+
+
+# The reference database that named an rDNA read, as the point's shape:
+# value -> (name, marker, area relative to a circle's). A triangle needs more
+# area than a circle to read as the same size.
+SOURCE_COLUMN = "rdna_taxonomy_source"
+SOURCE_MARKERS = {"silva": ("SILVA", "o", 1.0), "pr2": ("PR2", "^", 2.2)}
+OTHER_SOURCE = ("other source", "s", 1.0)
+
+
+def source_markers(rdna: pd.DataFrame) -> list[tuple[str, str, float, pd.Series]]:
+    """(name, marker, relative area, mask) of each source among the rDNA reads.
+
+    One unnamed circle for all of them when the frame has no source column."""
+    if SOURCE_COLUMN not in rdna.columns:
+        return [("", "o", 1.0, pd.Series(True, index=rdna.index))]
+    source = rdna[SOURCE_COLUMN].astype("string").str.lower()
+    found = [(*style, (source == value).fillna(False).astype(bool))
+             for value, style in SOURCE_MARKERS.items()]
+    found.append((*OTHER_SOURCE, ~source.isin(list(SOURCE_MARKERS)).fillna(False).astype(bool)))
+    return [entry for entry in found if entry[3].any()]
 
 
 @dataclass(frozen=True)
@@ -150,6 +177,46 @@ class Background:
     x_range: tuple[float, float]
     y_range: tuple[float, float]
     regions: tuple[BackgroundRegion, ...] = ()
+    gc_field: bool = False
+
+
+# GC field: the empty space around the reads, shaded by the GC of the reads
+# nearby. Grey, because every hue is taken by a Tiara class or an rDNA group.
+# The range is fixed, so a shade means the same GC in every sample.
+GC_COLUMN = "GC_Content"
+GC_RANGE = (30.0, 70.0)
+GC_GREYS = ("#f7f7f7", "#858585")
+GC_SMOOTH_PX = 8         # blur of the field
+GC_REACH_PX = (12, 30)   # full strength up to the first distance, gone at the second
+GC_FULL_WEIGHT = 0.03    # smoothed cover at full strength; a lone read stays faint
+GC_GAP_PX = 2            # white rim that keeps the pale reads off the grey
+
+
+def paint_gc_field(image: np.ndarray, mean_gc: np.ndarray) -> np.ndarray:
+    """image with its empty pixels shaded by the GC of the reads around them.
+
+    mean_gc is the mean GC of the reads in each pixel, NaN where there are
+    none. Every occupied pixel counts once, so a dense pile of reads does not
+    spread its GC over its neighbours.
+    """
+    from scipy.ndimage import distance_transform_edt, gaussian_filter
+
+    filled = np.isfinite(mean_gc)
+    if not filled.any():
+        return image
+    weight = gaussian_filter(filled.astype(float), GC_SMOOTH_PX)
+    total = gaussian_filter(np.where(filled, mean_gc, 0.0), GC_SMOOTH_PX)
+    gc = np.divide(total, weight, out=np.full_like(total, GC_RANGE[0]), where=weight > 1e-9)
+    share = np.clip((gc - GC_RANGE[0]) / (GC_RANGE[1] - GC_RANGE[0]), 0, 1)
+    low, high = (np.array(to_rgb(color)) for color in GC_GREYS)
+    shade = low + share[..., None] * (high - low)
+
+    distance = distance_transform_edt(~filled)
+    near, far = GC_REACH_PX
+    strength = (np.clip((far - distance) / (far - near), 0, 1)
+                * np.clip(weight / GC_FULL_WEIGHT, 0, 1))
+    strength[distance < GC_GAP_PX] = 0
+    return np.where(filled[..., None], image, 1 - strength[..., None] * (1 - shade))
 
 
 def _densest_point(mask: np.ndarray, x_range, y_range, box: int = 41):
@@ -174,14 +241,16 @@ def _densest_point(mask: np.ndarray, x_range, y_range, box: int = 41):
 
 
 def render_background(df: pd.DataFrame, xcol: str, ycol: str,
-                      tiara: bool = False) -> Background:
+                      tiara: bool = False, gc_field: bool = False) -> Background:
     """Every read as one faint pixel. Drawn once per method and used for all columns.
 
     With tiara, the pixels are painted by Tiara's class_combined instead of a
     single grey, so the plot carries both annotations: the map underneath is
     what Tiara calls every read, the bright points on top are the rDNA
     assignments. Regions are painted largest first, so a rare class — the
-    organelle reads above all — is never buried under a common one.
+    organelle calls above all — is never buried under a common one.
+
+    gc_field, with tiara, also shades the space around the reads by their GC.
     """
     from kmer_ord.vis.embedding_plots import _padded_data_range
 
@@ -201,7 +270,10 @@ def render_background(df: pd.DataFrame, xcol: str, ycol: str,
     for label, mask, color in tiara_region_masks(df):
         pixels = canvas.points(df[mask.values], xcol, ycol, ds.count()).values > 0
         image[pixels] = to_rgb(color)
-        at = _densest_point(pixels, x_range, y_range)
+        # A handful of scattered reads has no area of its own to name; its label
+        # would sit on another class. Those are in the legend only.
+        at = (_densest_point(pixels, x_range, y_range)
+              if mask.mean() >= LABEL_MIN_FRACTION else None)
         # Two names on top of each other are worse than one name and a legend
         # entry, so a label too close to one already placed is dropped.
         if at is not None and any(abs(at[0] - x) < span[0] * LABEL_GAP
@@ -211,22 +283,61 @@ def render_background(df: pd.DataFrame, xcol: str, ycol: str,
         if at is not None:
             placed.append(at)
         regions.append(BackgroundRegion(label, int(mask.sum()), color, at))
-    return Background(image, x_range, y_range, tuple(regions))
+    if gc_field:
+        image = paint_gc_field(image, canvas.points(df, xcol, ycol, ds.mean(GC_COLUMN)).values)
+    return Background(image, x_range, y_range, tuple(regions), gc_field=gc_field)
 
 
 def tiara_region_masks(df: pd.DataFrame) -> list[tuple[str, pd.Series, str]]:
-    """Tiara's classes merged into the background regions, largest first.
+    """Tiara's class_combined values as background regions, largest first.
 
     Largest first is the drawing order everywhere: painted that way, a rare
-    class such as the organelle reads ends up on top instead of buried.
+    class such as plastid ends up on top instead of buried.
     """
     values = df[TIARA_COLUMN].astype("string")
     named = {name for _label, names, _color in TIARA_REGIONS for name in names}
-    members = [(TIARA_UNKNOWN_LABEL, values.isna() | ~values.isin(named), TIARA_UNKNOWN)]
+    missing = values.isna()
+    members = [(TIARA_UNKNOWN_LABEL, ~missing & ~values.isin(named), TIARA_UNKNOWN),
+               (TIARA_MISSING_LABEL, missing, TIARA_MISSING)]
     members += [(label, values.isin(names), color)
                 for label, names, color in TIARA_REGIONS]
     members = [m for m in members if m[1].any()]
     return sorted(members, key=lambda m: -int(m[1].sum()))
+
+
+def _draw_legends(axes, renderer, sections, left: float, top: float) -> float:
+    """Stack the legends downwards from (left, top), in pixels of the plot area,
+    and return the width they take.
+
+    sections is a list of (title, handles). Several get a titled box each, all
+    of one width; a single one is drawn plain, as it needs no telling apart.
+    """
+    def place(handles, title, x, y):
+        legend = axes.legend(handles=handles, title=title, loc="upper left", frameon=False,
+                             borderpad=0, borderaxespad=0, handletextpad=0.3, fontsize=10,
+                             labelspacing=0.4 if title else 0.5, alignment="left",
+                             title_fontproperties={"size": 10, "weight": "bold"},
+                             bbox_to_anchor=(x / PLOT_W, y / PLOT_H))
+        extent = legend.get_window_extent(renderer)
+        return legend, extent.width, extent.height
+
+    if len(sections) == 1:
+        return place(sections[0][1], None, left, PLOT_H)[1]
+
+    boxes, widest = [], 0.0
+    for title, handles in sections:
+        legend, width, height = place(handles, title, left + LEGEND_PAD, top - LEGEND_PAD)
+        if len(boxes) < len(sections) - 1:
+            axes.add_artist(legend)      # or the next axes.legend() replaces it
+        boxes.append((top, height + 2 * LEGEND_PAD))
+        top -= height + 2 * LEGEND_PAD + LEGEND_BOX_GAP
+        widest = max(widest, width)
+    for box_top, height in boxes:
+        axes.add_patch(Rectangle((left / PLOT_W, (box_top - height) / PLOT_H),
+                                 (widest + 2 * LEGEND_PAD) / PLOT_W, height / PLOT_H,
+                                 transform=axes.transAxes, clip_on=False, fill=False,
+                                 edgecolor="#999999", linewidth=0.7))
+    return widest + 2 * LEGEND_PAD
 
 
 def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: HighlightGroups,
@@ -266,15 +377,20 @@ def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: High
                     extent=(*background.x_range, *background.y_range), zorder=0)
         rdna = df[df["sequence_id"].isin(groups.key.index)]
         position = rdna["sequence_id"].map(groups.key)
+        sources = source_markers(rdna)
         for index in groups.draw_order:
-            reads = rdna[position == index]
-            axes.scatter(reads[f"{method}_1"], reads[f"{method}_2"], s=POINT_AREA, linewidths=0,
-                         alpha=POINT_ALPHA, color=groups.groups[index].color)
+            for _name, marker, area, of_source in sources:
+                reads = rdna[(position == index) & of_source]
+                if reads.empty:
+                    continue
+                axes.scatter(reads[f"{method}_1"], reads[f"{method}_2"], s=POINT_AREA * area,
+                             marker=marker, linewidths=0, alpha=POINT_ALPHA,
+                             color=groups.groups[index].color)
         for region in background.regions:
             if region.at is None:
                 continue
             text = axes.text(*region.at, region.label, fontsize=9, color="#3f3f3f",
-                             ha="center", va="center", zorder=4)
+                             ha="center", va="center", zorder=4, alpha=LABEL_ALPHA)
             # The names sit on the map they describe, so a region is never
             # identified by its colour alone.
             text.set_path_effects([withStroke(linewidth=2.5, foreground="white")])
@@ -300,34 +416,51 @@ def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: High
             masks = (tiara_region_masks(df)
                      if background.regions and include_background else None)
             colors = [color for _label, _mask, color in masks] if masks else None
-            for strip_axes, axis_col, data_range, orientation, bin_px in (
-                    (top_axes, f"{method}_1", background.x_range, "horizontal", PLOT_W),
-                    (right_axes, f"{method}_2", background.y_range, "vertical", PLOT_H)):
-                bins = sum_length_bins(df, axis_col, groups, n_bins=HIST_BINS,
+            strips = [(strip_axes, orientation,
+                       sum_length_bins(df, axis_col, groups, n_bins=HIST_BINS,
                                        value_range=data_range,
                                        include_background=include_background,
-                                       background_masks=masks)
+                                       background_masks=masks))
+                      for strip_axes, axis_col, data_range, orientation in (
+                          (top_axes, f"{method}_1", background.x_range, "horizontal"),
+                          (right_axes, f"{method}_2", background.y_range, "vertical"))]
+            # One scale for both strips, marked as on the parameter screens.
+            bars = np.concatenate([bins[bins > 0] for _axes, _orientation, bins in strips])
+            span = (float(bars.min()) * 0.8, float(bars.max()) * 1.2) if bars.size else None
+            for strip_axes, orientation, bins in strips:
                 draw_sum_length_hist(strip_axes, bins, groups, orientation=orientation,
-                                     log=True, background_colors=colors)
+                                     log=True, background_colors=colors, span=span)
             top_axes.set_title(title, loc="left", fontweight="bold", fontsize=12)
         else:
             axes.set_title(title, loc="left", fontweight="bold", fontsize=12)
 
-        handles = [Line2D([], [], marker="o", linestyle="", color=group.color, markersize=6,
-                          label=f"{group.label} ({group.count:,})") for group in groups.groups]
+        def group_marker(index: int) -> str:
+            """The shape of a group's reads, or a circle when they are mixed."""
+            used = {marker for _name, marker, _area, of_source in sources
+                    if (of_source & (position == index)).any()}
+            return used.pop() if len(used) == 1 else "o"
+
+        sections = [(f"rDNA-miner: {rank_name(column)} (reads)", [
+            Line2D([], [], marker=group_marker(index), linestyle="", color=group.color,
+                   markersize=6, label=f"{group.label} ({group.count:,})")
+            for index, group in enumerate(groups.groups)])]
+        if SOURCE_COLUMN in rdna.columns and sources:
+            sections.insert(0, ("rDNA classified with:", [
+                Line2D([], [], marker=marker, linestyle="", color="#4d4d4d",
+                       markerfacecolor="white", markersize=6,
+                       label=f"{name} ({int(of_source.sum()):,})")
+                for name, marker, _area, of_source in sources]))
         if background.regions:
             # Squares, not dots: the map underneath is a different kind of
             # thing from the reads plotted on top of it.
-            handles.append(Line2D([], [], linestyle="", label="Tiara class, background:"))
-            handles += [Line2D([], [], marker="s", linestyle="", color=region.color,
-                               markersize=8, label=f"{region.label} ({region.count:,})")
-                        for region in sorted(background.regions, key=lambda r: -r.count)]
-        # The axes edge is LEGEND_GAP pixels to the left of the legend, plus the
+            sections.append(("Tiara: class_combined (reads)", [
+                Line2D([], [], marker="s", linestyle="", color=region.color, markersize=8,
+                       label=f"{region.label} ({region.count:,})")
+                for region in sorted(background.regions, key=lambda r: -r.count)]))
+        # The axes edge is LEGEND_GAP pixels to the left of the legends, plus the
         # width of the right-hand histogram strip when there is one.
-        legend = axes.legend(handles=handles, loc="upper left", frameon=False, borderpad=0,
-                             borderaxespad=0, handletextpad=0.3, fontsize=10,
-                             bbox_to_anchor=(1 + (strip + LEGEND_GAP) / PLOT_W, 1))
-        legend_w = legend.get_window_extent(canvas.get_renderer()).width
+        legend_w = _draw_legends(axes, canvas.get_renderer(), sections,
+                                 left=PLOT_W + strip + LEGEND_GAP, top=PLOT_H + strip)
 
         width = int(np.ceil(MARGIN_LEFT + PLOT_W + strip + LEGEND_GAP + legend_w + MARGIN_RIGHT))
         figure.set_size_inches(width / DPI, height / DPI)
@@ -340,6 +473,20 @@ def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: High
             right_axes.set_position(((MARGIN_LEFT + PLOT_W + HIST_GAP) / width,
                                      MARGIN_BOTTOM / height,
                                      HIST_PX / width, PLOT_H / height))
+        if background.gc_field:
+            # Bottom right, below the legend.
+            left = MARGIN_LEFT + PLOT_W + strip + LEGEND_GAP + 16
+            bar = figure.add_axes((left / width, (MARGIN_BOTTOM + 34) / height,
+                                   230 / width, 16 / height))
+            ramp = LinearSegmentedColormap.from_list("gc", GC_GREYS)
+            bar.imshow(np.linspace(0, 1, 256)[None], cmap=ramp, aspect="auto",
+                       extent=(*GC_RANGE, 0, 1))
+            bar.set_yticks([])
+            low, high = GC_RANGE
+            middle = (low + high) / 2
+            bar.set_xticks([low, middle, high], [f"≤{low:.0f}", f"{middle:.0f}", f"≥{high:.0f}"])
+            bar.tick_params(labelsize=8, length=2.5)
+            bar.set_title("shading: mean GC (%)\nof nearby reads", loc="left", fontsize=10)
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         canvas.print_png(str(out_path))
@@ -356,11 +503,41 @@ PANEL_BACKGROUND_ALPHA = 0.55
 # as a shape, not as a readable scale: no ticks, no labels.
 PANEL_HIST_PX = 34
 PANEL_HIST_BINS = 40
+# With a shared scale the strips carry decade marks and need the room.
+PANEL_HIST_SCALED_PX = 46
+
+
+def panel_hist_span(df: pd.DataFrame, method: str, groups: HighlightGroups, size: int,
+                    tiara: bool = False) -> tuple[float, float]:
+    """Smallest and largest bar of one panel's histograms, all reads.
+
+    Combined over a grid's panels this gives the scale they can share."""
+    frame = df.dropna(subset=[f"{method}_1", f"{method}_2"])
+    bars = [bins[bins > 0] for _axis, bins, _colors in _panel_strips(
+        frame, method, groups, size, "all", tiara and TIARA_COLUMN in frame.columns)]
+    bars = np.concatenate(bars)
+    return (float(bars.min()), float(bars.max())) if bars.size else (np.inf, 0.0)
+
+
+def _panel_strips(frame, method, groups, size, histograms, use_tiara):
+    """(orientation, bins, background colours) of a panel's two histograms."""
+    from kmer_ord.vis.embedding_plots import PARAM_SCREEN_RANGE_PAD_PX, _padded_data_range
+    from kmer_ord.vis.highlight_hist import sum_length_bins
+
+    include_background = histograms == "all"
+    masks = tiara_region_masks(frame) if use_tiara and include_background else None
+    colors = [color for _label, _mask, color in masks] if masks else None
+    for axis_col, orientation in ((f"{method}_1", "horizontal"), (f"{method}_2", "vertical")):
+        value_range = _padded_data_range(frame[axis_col], size, PARAM_SCREEN_RANGE_PAD_PX)
+        yield orientation, sum_length_bins(
+            frame, axis_col, groups, n_bins=PANEL_HIST_BINS, value_range=value_range,
+            include_background=include_background, background_masks=masks), colors
 
 
 def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroups,
                            size: int, histograms: str | None = None,
-                           tiara: bool = False) -> "Image.Image":
+                           tiara: bool = False,
+                           hist_span: tuple[float, float] | None = None) -> "Image.Image":
     """One parameter-screen cell in the highlight style, as a PIL image.
 
     No axes, labels or legend: the grid draws those once around the panels.
@@ -372,7 +549,8 @@ def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroup
     each axis within the same panel size. With tiara the faint background is
     painted by Tiara's classes instead of one grey, as in the single plots;
     the panel is too small for the region names, which the grid's legend
-    carries instead.
+    carries instead. hist_span puts the histograms on a fixed log scale with
+    decade marks; the grid prints the labels at its edge.
     """
     from PIL import Image
 
@@ -380,7 +558,6 @@ def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroup
         check_variant,
         draw_sum_length_hist,
         require_length,
-        sum_length_bins,
     )
 
     check_variant(histograms)
@@ -394,7 +571,8 @@ def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroup
 
     figure = Figure(figsize=(size / DPI, size / DPI), dpi=DPI, facecolor="white")
     canvas = FigureCanvasAgg(figure)
-    share = PANEL_HIST_PX / size if histograms else 0.0
+    strip_px = PANEL_HIST_PX if hist_span is None else PANEL_HIST_SCALED_PX
+    share = strip_px / size if histograms else 0.0
     axes = figure.add_axes((0, 0, 1 - share, 1 - share))
     axes.set_facecolor("white")
 
@@ -435,21 +613,15 @@ def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroup
         spine.set_visible(False)
 
     if histograms:
-        include_background = histograms == "all"
-        for position, axis_col, data_range, orientation in (
-                ((0.0, 1 - share, 1 - share, share), xcol, x_range, "horizontal"),
-                ((1 - share, 0.0, share, 1 - share), ycol, y_range, "vertical")):
-            strip_axes = figure.add_axes(position)
+        positions = {"horizontal": (0.0, 1 - share, 1 - share, share),
+                     "vertical": (1 - share, 0.0, share, 1 - share)}
+        for orientation, bins, colors in _panel_strips(
+                frame, method, groups, size, histograms, use_tiara):
+            strip_axes = figure.add_axes(positions[orientation])
             strip_axes.set_facecolor("white")
-            masks = (tiara_region_masks(frame)
-                     if use_tiara and include_background else None)
-            colors = [color for _label, _mask, color in masks] if masks else None
-            bins = sum_length_bins(frame, axis_col, groups, n_bins=PANEL_HIST_BINS,
-                                   value_range=data_range,
-                                   include_background=include_background,
-                                   background_masks=masks)
             draw_sum_length_hist(strip_axes, bins, groups, orientation=orientation,
-                                 log=True, bare=True, background_colors=colors)
+                                 log=True, bare=True, background_colors=colors,
+                                 span=hist_span)
 
     canvas.draw()
     image = Image.frombuffer("RGBA", canvas.get_width_height(),

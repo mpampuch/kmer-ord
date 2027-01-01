@@ -56,6 +56,21 @@ OUTLINE_WIDTH = 1.0
 PANEL_OUTLINE_WIDTH = 0.6
 
 
+# Named decades of a base count; the decades between them get a bare tick.
+NAMED_DECADES = {0: "1 b", 3: "1 kb", 6: "1 Mb", 9: "1 Gb", 12: "1 Tb"}
+
+
+def decade_ticks(span: tuple[float, float]) -> list[tuple[float, str]]:
+    """(position, label) of every decade strictly inside a log span.
+
+    position is the fraction of the axis, 0 at its floor. The label is empty
+    for the decades between the named ones, which are too dense to print."""
+    low, high = np.log10(span[0]), np.log10(span[1])
+    return [((decade - low) / (high - low), NAMED_DECADES.get(decade, ""))
+            for decade in range(int(np.ceil(low)), int(np.floor(high)) + 1)
+            if low < decade < high]
+
+
 def check_variant(histograms: str | None) -> None:
     if histograms is not None and histograms not in VARIANTS:
         raise ValueError(
@@ -124,7 +139,8 @@ def _colors(groups: HighlightGroups, columns: int,
 
 def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
                          orientation: str, log: bool, bare: bool = False,
-                         background_colors: list[str] | None = None) -> None:
+                         background_colors: list[str] | None = None,
+                         span: tuple[float, float] | None = None) -> None:
     """Stacked bars of summed length along one axis of a highlight plot.
 
     orientation is "horizontal" for the strip above the plot (bars rise) and
@@ -148,6 +164,11 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
     scale of the sample and the coloured groups stay legible.
 
     The largest group is drawn first, so the rare ones end up in front.
+
+    span fixes the value axis, so that several panels can share one scale; its
+    low end must be below every non-zero bar. A strip with a span also gets
+    decade marks: a line across it at each named decade, a short tick at the
+    others. They are labelled 1 kb, 1 Mb, ... here unless the strip is bare.
     """
     n_bins, columns = bins.shape
     edges = np.linspace(0.0, 1.0, n_bins + 1)
@@ -158,11 +179,16 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
 
     positive = bins[bins > 0]
     floor = float(positive.min()) * 0.5 if positive.size else 1.0
+    if span is not None:
+        floor = span[0]
 
     def draw(values: np.ndarray, base: np.ndarray, color: str,
              alpha: float = GROUP_ALPHA) -> np.ndarray:
         if not values.any():
             return base
+        # Bars start at the floor and end at their value, not at floor + value,
+        # which on a log axis overstates the short ones.
+        values = np.where(values > 0, values - floor, 0.0)
         if orientation == "horizontal":
             axes.bar(centres, values, width=width, bottom=base,
                      color=color, alpha=alpha, linewidth=0, align="center")
@@ -200,7 +226,7 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
             along.append(edges[index])
             across.append(floor)
             for position in range(index, end + 1):
-                top = floor + values[position]
+                top = values[position]
                 along.extend((edges[position], edges[position + 1]))
                 across.extend((top, top))
             along.append(edges[end + 1])
@@ -233,7 +259,11 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
     for index in groups.draw_order:
         trace(bins[:, index], colors[index])
 
-    span = (floor, max(float(base.max()), floor * 10))
+    if span is None:
+        span = (floor, max(float(base.max()), floor * 10))
+        marks = []
+    else:
+        marks = decade_ticks(span) if log else []
     if orientation == "horizontal":
         axes.set_xlim(0.0, 1.0)
         if log:
@@ -245,18 +275,32 @@ def draw_sum_length_hist(axes, bins: np.ndarray, groups: HighlightGroups,
             axes.set_xscale("log")
         axes.set_xlim(*span)
 
+    line = axes.axhline if orientation == "horizontal" else axes.axvline
+    marks = [(span[0] * (span[1] / span[0]) ** fraction, label) for fraction, label in marks]
+    for value, label in marks:
+        if label or bare:
+            line(value, 0.0, 1.0 if label else 0.03, color="#333333",
+                 alpha=0.55 if label else 0.9, linewidth=0.4, zorder=4)
+
     if bare:
         axes.set_xticks([])
         axes.set_yticks([])
         for spine in axes.spines.values():
             spine.set_visible(False)
     else:
-        from matplotlib.ticker import LogLocator, NullFormatter
+        from matplotlib.ticker import FixedFormatter, FixedLocator, LogLocator, NullFormatter
 
         for side in ("top", "right"):
             axes.spines[side].set_visible(False)
         value_axis = axes.yaxis if orientation == "horizontal" else axes.xaxis
-        if log:
+        if marks:
+            value_axis.set_major_locator(FixedLocator([v for v, label in marks if label]))
+            value_axis.set_major_formatter(FixedFormatter([label for _v, label in marks if label]))
+            value_axis.set_minor_locator(FixedLocator([v for v, label in marks if not label]))
+            value_axis.set_minor_formatter(NullFormatter())
+            # "1 Mb" is wider than a power of ten; this keeps it in the margin.
+            value_axis.set_tick_params(which="major", length=2.5, pad=1)
+        elif log:
             # Three decade labels at most: the strip is narrow and the numbers
             # run into the plot's own axis labels when there are more.
             value_axis.set_major_locator(LogLocator(base=10, numticks=3))
