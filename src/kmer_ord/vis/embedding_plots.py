@@ -12,23 +12,33 @@ import datashader as ds
 import datashader.transfer_functions as tf
 from datashader.utils import export_image
 from colorcet import fire, CET_L17
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 from kmer_ord.utils.logging_utils import section, info, warn
 from kmer_ord.vis.categorical_palettes import (
     DEFAULT_CATEGORICAL_PALETTE,
     NA_COLOR,
     NA_LABEL,
+    TIARA_COLUMN,
     categorical_hex_colors,
 )
 from kmer_ord.vis.highlight_hist import LENGTH_COLUMN
 from kmer_ord.vis.highlight_plots import (
+    GC_COLUMN,
+    GC_GREYS,
+    GC_RANGE,
+    SOURCE_COLUMN,
+    group_markers,
     highlight_groups,
+    panel_hist_span,
     panel_legend_key,
+    rank_name,
     rdna_columns,
     render_background,
     render_highlight_panel,
     save_highlight_plot,
+    source_markers,
+    tiara_region_masks,
 )
 
 # Internal identifier columns (one unique value per sequence) that must never
@@ -186,6 +196,14 @@ def plot_embeddings_from_db(db_path: Path, output_root: Path, mode: str = "all")
             else:
                 highlights[col] = groups
 
+    # With Tiara's classes in the table, the same plots on Tiara's map.
+    has_tiara = (mode in ("categorical", "all") and features_df is not None
+                 and _has_labels(features_df, TIARA_COLUMN))
+    if has_tiara:
+        from kmer_ord.vis.tiara_plots import plot_tiara_maps, plot_tiara_summary
+
+        plot_tiara_summary(features_df, output_root)
+
     for method in methods:
         emb_df = _extract_method_coordinates(conn, method)
         if emb_df.empty:
@@ -225,6 +243,11 @@ def plot_embeddings_from_db(db_path: Path, output_root: Path, mode: str = "all")
                             stem.with_name(stem.name + suffix).with_suffix(".png"),
                             histograms=variant)
 
+        if has_tiara:
+            plot_tiara_maps(merged, method, method_dir)
+        if has_tiara and highlights:
+            _save_tiara_highlights(merged, method, highlights, method_dir)
+
         # Loop over continuous features
         if mode in ("continuous", "all"):
             for col in continuous_cols:
@@ -246,6 +269,32 @@ def plot_embeddings_from_db(db_path: Path, output_root: Path, mode: str = "all")
     conn.close()
 
 
+
+
+def _has_labels(features_df, column) -> bool:
+    return column in features_df.columns and features_df[column].notna().any()
+
+
+def _save_tiara_highlights(merged, method, highlights, method_dir):
+    """The rDNA highlight plots on Tiara's map, plain and with the GC field.
+
+    Written beside the grey-background plots. The sum-length histograms are
+    included when the reads carry a length."""
+    hist = "all" if LENGTH_COLUMN in merged.columns else None
+    suffix = "_hist" if hist else ""
+    xcol, ycol = f"{method}_1", f"{method}_2"
+    backgrounds = {"tiara": render_background(merged, xcol, ycol, tiara=True)}
+    if GC_COLUMN in merged.columns and merged[GC_COLUMN].notna().any():
+        backgrounds["tiara_gc"] = render_background(merged, xcol, ycol, tiara=True,
+                                                    gc_field=True)
+    for col, groups in highlights.items():
+        if col == SOURCE_COLUMN:      # the point shapes already say this
+            continue
+        for name, background in backgrounds.items():
+            save_highlight_plot(
+                merged, method, col, groups, background,
+                method_dir / f"{method}_by_{col}_highlight_{name}{suffix}.png",
+                histograms=hist)
 
 
 def _discover_geometry_methods(conn):
@@ -500,12 +549,30 @@ def _draw_legend_onto(pil_img, color_key, swatch=14, row_h=20, padding=8):
     return composite
 
 
+GC_LEGEND = "gc"   # marker of the legend section that holds the GC scale
+
+
+def _draw_marker(draw, x, y, size, marker, color, outlined=False):
+    """One legend marker in the size-wide square at (x, y)."""
+    style = {"outline": "#4d4d4d", "fill": "white"} if outlined else {"fill": color}
+    if marker == "o":
+        draw.ellipse([x + 2, y + 2, x + size - 2, y + size - 2], **style)
+    elif marker == "^":
+        draw.polygon([(x + size / 2, y + 1), (x + size - 1, y + size - 2),
+                      (x + 1, y + size - 2)], **style)
+    else:
+        draw.rectangle([x, y, x + size, y + size], fill=style["fill"], outline="black")
+
+
 def _draw_legend_sections_onto(pil_img, sections, swatch=14, row_h=20, padding=8):
     """Like _draw_legend_onto, for several separate legends.
 
-    sections is a list of (title, color_key, marker), marker being "dot" or
-    "square". Each gets its own titled box, stacked at the right edge."""
-    sections = [section for section in sections if section[1]]
+    sections is a list of (title, color_key, markers), each drawn as its own
+    titled box, stacked at the right edge. markers is one matplotlib marker
+    ("o", "^", "s") for the whole section or a list with one per entry. A
+    colour of None draws the marker as an outline. GC_LEGEND as the marker
+    draws the scale of the GC field instead of entries."""
+    sections = [section for section in sections if section[1] or section[2] == GC_LEGEND]
     if not sections:
         return pil_img
 
@@ -520,11 +587,12 @@ def _draw_legend_sections_onto(pil_img, sections, swatch=14, row_h=20, padding=8
         return measurer.textbbox((0, 0), str(text), font=font)[2]
 
     box_w = padding * 2 + max(
-        max(text_w(title), *(swatch + padding + text_w(label) for label in key))
+        max([text_w(title), *(swatch + padding + text_w(label) for label in key)])
         for title, key, _ in sections
     )
     gap = padding * 2
-    heights = [padding * 2 + row_h * (len(key) + 1) for _, key, _ in sections]
+    heights = [padding * 2 + row_h * (3 if marker == GC_LEGEND else len(key) + 1)
+               for _, key, marker in sections]
     legend_h = padding * 2 + sum(heights) + gap * (len(sections) - 1)
 
     composite = Image.new(
@@ -544,17 +612,28 @@ def _draw_legend_sections_onto(pil_img, sections, swatch=14, row_h=20, padding=8
         draw.text((x, y - 1), title, fill="black", font=font,
                   stroke_width=0.4, stroke_fill="black")
         y += row_h
-        for label, color in key.items():
-            box = [x, y, x + swatch, y + swatch]
-            if marker == "dot":
-                draw.ellipse([x + 2, y + 2, x + swatch - 2, y + swatch - 2], fill=color)
-            else:
-                draw.rectangle(box, fill=color, outline="black")
+        if marker == GC_LEGEND:
+            _draw_gc_scale(draw, x, y, box_w - 2 * padding, font)
+        for index, (label, color) in enumerate(key.items()):
+            shape = marker if isinstance(marker, str) else marker[index]
+            _draw_marker(draw, x, y, swatch, shape, color, outlined=color is None)
             draw.text((x + swatch + padding, y - 1), str(label), fill="black", font=font)
             y += row_h
         top += box_h + gap
 
     return composite
+
+
+def _draw_gc_scale(draw, x, y, width, font, height=12):
+    low, high = (np.array(ImageColor.getrgb(color)) for color in GC_GREYS)
+    for i in range(width):
+        shade = low + (high - low) * i / max(width - 1, 1)
+        draw.line([x + i, y, x + i, y + height], fill=tuple(int(round(v)) for v in shade))
+    draw.rectangle([x, y, x + width, y + height], outline="#999999")
+    middle = sum(GC_RANGE) / 2
+    for at, label, anchor in ((x, f"<={GC_RANGE[0]:.0f}", "la"), (x + width / 2, f"{middle:.0f}", "ma"),
+                              (x + width, f">={GC_RANGE[1]:.0f}", "ra")):
+        draw.text((at, y + height + 3), label, fill="black", font=font, anchor=anchor)
 
 
 def _add_categorical_legend(img, color_key, **kwargs):
@@ -1001,7 +1080,7 @@ def render_param_screen_feature_grid(
     """Composite one feature's panels. Rows are axis1, columns are axis2.
 
     Each panel is already scaled to its own coordinate range. legend_info is
-    a category colour key, a list of (title, colour key, marker) sections for
+    a category colour key, a list of (title, colour key, markers) sections for
     separate legends, or a (vmin, vmax) pair for a continuous feature.
     hist_span is the log scale the panels' histograms were drawn on, when they
     share one: its labels go left of each row, for the strips above the maps,
@@ -1189,6 +1268,14 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
             feature_columns.append(col)
     if hist_variants and LENGTH_COLUMN not in feature_columns:
         feature_columns.append(LENGTH_COLUMN)
+    # The Tiara grid puts every panel's histograms on one scale, so it needs
+    # the length as well as the classes.
+    tiara_cols = [col for col in highlight_by_col if col != SOURCE_COLUMN] \
+        if hist_variants and _has_labels(features_df, TIARA_COLUMN) else []
+    if tiara_cols and TIARA_COLUMN not in feature_columns:
+        feature_columns.append(TIARA_COLUMN)
+    if tiara_cols and GC_COLUMN in features_df.columns and GC_COLUMN not in feature_columns:
+        feature_columns.append(GC_COLUMN)
     features_view = features_df[feature_columns].copy()
     features_view["sequence_id"] = features_view["sequence_id"].astype(str)
 
@@ -1214,6 +1301,8 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
         per_hist = {(col, variant): {} for col in highlight_by_col
                     for variant, _ in hist_variants}
         seen_positions = set()
+        tiara_spans = {col: [] for col in tiara_cols}
+        tiara_paths = {}
 
         for meta in panels_meta:
             position = (meta["axis1_value"], meta["axis2_value"])
@@ -1262,6 +1351,11 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
                         per_hist[(col, variant)][position] = render_highlight_panel(
                             merged, method, groups, width, histograms=variant
                         )
+                for col in tiara_cols:
+                    tiara_spans[col].append(panel_hist_span(
+                        merged, method, highlight_by_col[col], width, tiara=True))
+                if tiara_cols:
+                    tiara_paths[position] = meta["path"]
             finally:
                 # Drop this combination's sequence_id frame before the next file.
                 del embedding, merged
@@ -1320,3 +1414,61 @@ def plot_param_screen_features(db_path: Path, output_root: Path, mode: str = "al
                     mode="categorical",
                     legend_info=panel_legend_key(groups),
                 )
+
+        if tiara_paths:
+            _render_tiara_screen_grids(
+                features_view, tiara_paths, tiara_spans, highlight_by_col, method,
+                (axis1_name, axis1_vals), (axis2_name, axis2_vals), out_dir)
+
+
+def _render_tiara_screen_grids(features_view, paths, spans, highlight_by_col, method,
+                               axis1, axis2, out_dir):
+    """The highlight grids on Tiara's map, every histogram on one log scale,
+    plain and, when the reads carry a GC content, with the GC field.
+
+    The scale is only known once every panel has been measured, so this reads
+    the embeddings a second time, again one file at a time."""
+    scale = {}
+    for col, ends in spans.items():
+        low, high = min(end[0] for end in ends), max(end[1] for end in ends)
+        if np.isfinite(low) and high > 0:
+            scale[col] = (low * 0.8, high * 1.2)
+    variants = [False]
+    if GC_COLUMN in features_view.columns and features_view[GC_COLUMN].notna().any():
+        variants.append(True)
+    panels = {(col, gc): {} for col in scale for gc in variants}
+    for position, path in paths.items():
+        embedding = pd.read_csv(path, sep="\t")
+        embedding["sequence_id"] = embedding["sequence_id"].astype(str)
+        merged = embedding.merge(features_view, on="sequence_id", how="left")
+        for (col, gc), done in panels.items():
+            done[position] = render_highlight_panel(
+                merged, method, highlight_by_col[col], PARAM_SCREEN_PANEL_PX,
+                histograms="all", tiara=True, hist_span=scale[col], gc_field=gc)
+        del embedding, merged
+
+    regions = {f"{label} ({int(mask.sum()):,})": color
+               for label, mask, color in tiara_region_masks(features_view)}
+    for (col, gc), done in panels.items():
+        groups = highlight_by_col[col]
+        rdna = features_view[features_view["sequence_id"].isin(groups.key.index)]
+        legend = [
+            (f"rDNA-miner: {rank_name(col)} (reads)", panel_legend_key(groups),
+             group_markers(groups, rdna)),
+            ("Tiara: class_combined (reads)", regions, "s"),
+        ]
+        if SOURCE_COLUMN in rdna.columns:
+            sources = source_markers(rdna)
+            legend.insert(0, ("rDNA classified with:",
+                              {f"{name} ({int(mask.sum()):,})": None
+                               for name, _marker, _area, mask in sources},
+                              [marker for _name, marker, _area, _mask in sources]))
+        if gc:
+            legend.append(("Shading: mean GC (%) nearby", {}, GC_LEGEND))
+        render_param_screen_feature_grid(
+            panels=done, axis1_vals=axis1[1], axis2_vals=axis2[1],
+            axis1_name=axis1[0], axis2_name=axis2[0], method=method,
+            feature_col=f"{col} on Tiara class_combined "
+                        "(histograms: summed read length per bin, log scale)",
+            out_path=out_dir / f"{method}_by_{col}_highlight_tiara{'_gc' if gc else ''}_hist.png",
+            mode="categorical", legend_info=legend, hist_span=scale[col])

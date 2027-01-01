@@ -81,6 +81,16 @@ def source_markers(rdna: pd.DataFrame) -> list[tuple[str, str, float, pd.Series]
     return [entry for entry in found if entry[3].any()]
 
 
+def group_markers(groups: "HighlightGroups", rdna: pd.DataFrame) -> list[str]:
+    """Each group's shape, for the legend: the one all its reads share, or a
+    circle when they are mixed."""
+    position = rdna["sequence_id"].map(groups.key)
+    used = [{marker for _name, marker, _area, of_source in source_markers(rdna)
+             if (of_source & (position == index)).any()}
+            for index in range(len(groups.groups))]
+    return [markers.pop() if len(markers) == 1 else "o" for markers in used]
+
+
 @dataclass(frozen=True)
 class HighlightGroup:
     label: str
@@ -192,7 +202,13 @@ GC_FULL_WEIGHT = 0.03    # smoothed cover at full strength; a lone read stays fa
 GC_GAP_PX = 2            # white rim that keeps the pale reads off the grey
 
 
-def paint_gc_field(image: np.ndarray, mean_gc: np.ndarray) -> np.ndarray:
+# The same for a parameter-screen panel, whose map is about a seventh as wide.
+GC_PANEL = {"smooth": 3, "reach": (4, 9), "full_weight": 0.08, "gap": 1.5}
+
+
+def paint_gc_field(image: np.ndarray, mean_gc: np.ndarray, smooth: float = GC_SMOOTH_PX,
+                   reach: tuple[float, float] = GC_REACH_PX,
+                   full_weight: float = GC_FULL_WEIGHT, gap: float = GC_GAP_PX) -> np.ndarray:
     """image with its empty pixels shaded by the GC of the reads around them.
 
     mean_gc is the mean GC of the reads in each pixel, NaN where there are
@@ -204,18 +220,18 @@ def paint_gc_field(image: np.ndarray, mean_gc: np.ndarray) -> np.ndarray:
     filled = np.isfinite(mean_gc)
     if not filled.any():
         return image
-    weight = gaussian_filter(filled.astype(float), GC_SMOOTH_PX)
-    total = gaussian_filter(np.where(filled, mean_gc, 0.0), GC_SMOOTH_PX)
+    weight = gaussian_filter(filled.astype(float), smooth)
+    total = gaussian_filter(np.where(filled, mean_gc, 0.0), smooth)
     gc = np.divide(total, weight, out=np.full_like(total, GC_RANGE[0]), where=weight > 1e-9)
     share = np.clip((gc - GC_RANGE[0]) / (GC_RANGE[1] - GC_RANGE[0]), 0, 1)
     low, high = (np.array(to_rgb(color)) for color in GC_GREYS)
     shade = low + share[..., None] * (high - low)
 
     distance = distance_transform_edt(~filled)
-    near, far = GC_REACH_PX
+    near, far = reach
     strength = (np.clip((far - distance) / (far - near), 0, 1)
-                * np.clip(weight / GC_FULL_WEIGHT, 0, 1))
-    strength[distance < GC_GAP_PX] = 0
+                * np.clip(weight / full_weight, 0, 1))
+    strength[distance < gap] = 0
     return np.where(filled[..., None], image, 1 - strength[..., None] * (1 - shade))
 
 
@@ -434,14 +450,9 @@ def save_highlight_plot(df: pd.DataFrame, method: str, column: str, groups: High
         else:
             axes.set_title(title, loc="left", fontweight="bold", fontsize=12)
 
-        def group_marker(index: int) -> str:
-            """The shape of a group's reads, or a circle when they are mixed."""
-            used = {marker for _name, marker, _area, of_source in sources
-                    if (of_source & (position == index)).any()}
-            return used.pop() if len(used) == 1 else "o"
-
+        markers = group_markers(groups, rdna)
         sections = [(f"rDNA-miner: {rank_name(column)} (reads)", [
-            Line2D([], [], marker=group_marker(index), linestyle="", color=group.color,
+            Line2D([], [], marker=markers[index], linestyle="", color=group.color,
                    markersize=6, label=f"{group.label} ({group.count:,})")
             for index, group in enumerate(groups.groups)])]
         if SOURCE_COLUMN in rdna.columns and sources:
@@ -537,7 +548,8 @@ def _panel_strips(frame, method, groups, size, histograms, use_tiara):
 def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroups,
                            size: int, histograms: str | None = None,
                            tiara: bool = False,
-                           hist_span: tuple[float, float] | None = None) -> "Image.Image":
+                           hist_span: tuple[float, float] | None = None,
+                           gc_field: bool = False) -> "Image.Image":
     """One parameter-screen cell in the highlight style, as a PIL image.
 
     No axes, labels or legend: the grid draws those once around the panels.
@@ -550,7 +562,8 @@ def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroup
     painted by Tiara's classes instead of one grey, as in the single plots;
     the panel is too small for the region names, which the grid's legend
     carries instead. hist_span puts the histograms on a fixed log scale with
-    decade marks; the grid prints the labels at its edge.
+    decade marks; the grid prints the labels at its edge. gc_field shades
+    the space around the reads by their GC, as in the single plots.
     """
     from PIL import Image
 
@@ -592,19 +605,31 @@ def render_highlight_panel(df: pd.DataFrame, method: str, groups: HighlightGroup
                      color=HIGHLIGHT_BACKGROUND)
 
     rdna = frame[is_rdna]
+    sources = source_markers(rdna)
     position = rdna["sequence_id"].map(groups.key)
     for index in groups.draw_order:
         reads = rdna[position == index]
         if reads.empty:
             continue
-        axes.scatter(reads[xcol], reads[ycol], s=PANEL_POINT_PX ** 2, linewidths=0,
-                     alpha=POINT_ALPHA, color=groups.groups[index].color)
+        for _name, marker, area, of_source in sources:
+            part = reads[of_source.loc[reads.index]]
+            if not part.empty:
+                axes.scatter(part[xcol], part[ycol], s=PANEL_POINT_PX ** 2 * area,
+                             marker=marker, linewidths=0, alpha=POINT_ALPHA,
+                             color=groups.groups[index].color)
 
     # Same padding rule as the standard panels, so the two grids line up.
     from kmer_ord.vis.embedding_plots import PARAM_SCREEN_RANGE_PAD_PX, _padded_data_range
 
     x_range = _padded_data_range(frame[xcol], size, PARAM_SCREEN_RANGE_PAD_PX)
     y_range = _padded_data_range(frame[ycol], size, PARAM_SCREEN_RANGE_PAD_PX)
+    if gc_field:
+        pixels = round(size * (1 - share))
+        mean = ds.Canvas(plot_width=pixels, plot_height=pixels, x_range=x_range,
+                         y_range=y_range).points(frame, xcol, ycol, ds.mean(GC_COLUMN)).values
+        axes.imshow(paint_gc_field(np.ones((pixels, pixels, 3)), mean, **GC_PANEL),
+                    origin="lower", interpolation="nearest", aspect="auto",
+                    extent=(*x_range, *y_range), zorder=0)
     axes.set_xlim(x_range)
     axes.set_ylim(y_range)
     axes.set_xticks([])

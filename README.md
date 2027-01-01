@@ -135,6 +135,21 @@ kmer-ord visualise --db /data/kmerord.sqlite --output plots_run # database read 
 
 Each rDNA column also gets a readable version beside the standard plot, `<method>_by_rdna_<rank>_highlight.png`. Reads without rDNA are faint single pixels and rDNA reads are larger coloured points, with read counts in the legend. The eight largest groups have their own colour, the same in every method; smaller ones share a grey "other", and rDNA reads without a label at that rank are listed as "no family", "no genus" and so on. The standard plot still lists every group.
 
+When the database also holds Tiara's `class_combined`, `visualise` adds views of the two annotations together. They need no extra option and replace nothing:
+
+| File | Shows |
+|---|---|
+| `embeddings/<method>/<method>_by_rdna_<rank>_highlight_tiara_hist.png` | rDNA reads over every read coloured by Tiara class, with summed read length along both axes |
+| `embeddings/<method>/<method>_by_rdna_<rank>_highlight_tiara_gc_hist.png` | the same, with the space around the reads shaded by the mean GC of the reads nearby |
+| `embeddings/<method>/<method>_tiara_class_panels.png` | one map per Tiara class |
+| `embeddings/<method>/<method>_gc_and_length.png` | the map coloured by GC and by read length |
+| `embeddings/tiara_vs_rdna_order.png` | how many reads of each rDNA group fall in each Tiara class |
+| `embeddings/gc_length_by_tiara_class.png` | GC against read length, per class |
+| `param_screen/<normalisation>/<method>/<method>_by_rdna_<rank>_highlight_tiara_hist.png` | the parameter screen on Tiara's map, all histograms on one log scale |
+| `param_screen/.../<method>_by_rdna_<rank>_highlight_tiara_gc_hist.png` | the same, with the GC shading |
+
+In these plots an rDNA read is a circle when SILVA classified it and a triangle when PR2 did (`rdna_taxonomy_source`).
+
 `--output` writes `plots/`, the log and the benchmarks to another folder, so a workflow does not have to copy a large database next to its outputs. `--screen-root` names the folder that holds `dr/<normalisation>/<method>/parameter_screen` when it is not the database folder.
 
 Large-matrix recipe — PCA-pre with IncrementalPCA before DR:
